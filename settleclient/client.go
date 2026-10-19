@@ -192,6 +192,14 @@ func (c *Client) Payment(ctx context.Context, session, id string) (Payment, erro
 	return p, err
 }
 
+// Payments lists a session's latest payments, up to limit (settle allows
+// 50), the latest first.
+func (c *Client) Payments(ctx context.Context, session string, limit int) ([]Payment, error) {
+	var out struct{ Data []Payment }
+	err := c.do(ctx, "GET", "/v1/payments?limit="+strconv.Itoa(limit), session, "", nil, &out)
+	return out.Data, err
+}
+
 // Refund asks settle to refund a succeeded payment. Its outcome comes
 // later, as a payment.refunded or payment.refund_failed event.
 func (c *Client) Refund(ctx context.Context, session, id, idempotencyKey string) (Payment, error) {

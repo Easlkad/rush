@@ -109,6 +109,35 @@ func settleError(err error) error {
 	return err
 }
 
+// ErrNotSold: the order bought no such seats, so it has none to return.
+var ErrNotSold = errors.New("inventory: order bought no such seats")
+
+// Return puts the len(h.Seats) seats the order bought back on sale, once
+// it is refunded. Returning them again changes nothing.
+func (inv *Inventory) Return(ctx context.Context, h Hold) error {
+	n := len(h.Seats)
+	ids := make([]string, n)
+	for i := range n {
+		ids[i] = holdID(h.Sale, h.Order, n, i)
+	}
+	a, err := inv.ledger.Query(ctx, ledger.Query{Kind: ledger.LookupTransfers, IDs: ids})
+	if err != nil {
+		return err
+	}
+	if len(a.Transfers) != n {
+		return ErrNotSold
+	}
+	// A sold hold stays sold, so what was read holds when the returns land.
+	events := make([]ledger.Event, n)
+	for i, t := range a.Transfers {
+		if t.ID != ids[i] || t.State != ledger.Posted {
+			return ErrNotSold
+		}
+		events[i] = ledger.NewTransfer(returnID(h.Sale, h.Order, n, i), soldID(h.Sale), t.Debit, 1, 0, "")
+	}
+	return inv.write(ctx, events...)
+}
+
 // Expire releases every hold, in every sale, whose deadline is at or
 // before now and that is not sold yet. It returns how many orders it
 // released.

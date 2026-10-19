@@ -240,6 +240,70 @@ func TestHoldSellRelease(t *testing.T) {
 	counts(t, verify(t, inv, "s1"), 6, 2, 2)
 }
 
+// A refunded order's seats go back on sale and can be sold again.
+func TestReturn(t *testing.T) {
+	ctx := context.Background()
+	inv := newInventory(t, ledger.NewMemory())
+	open(t, inv, "s1", Grid(1, 4))
+	a := hold(t, "s1", "a", t0, "A1", "A2")
+	held := hold(t, "s1", "b", t0, "A3")
+	released := hold(t, "s1", "c", t0, "A4")
+	for _, h := range []Hold{a, held, released} {
+		if err := inv.Hold(ctx, h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := inv.Sell(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := inv.Release(ctx, released); err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range []Hold{held, released, hold(t, "s1", "a", t0, "A1"), hold(t, "s1", "never", t0, "A1")} {
+		if err := inv.Return(ctx, h); !errors.Is(err, ErrNotSold) {
+			t.Fatalf("returning %s's %v: %v", h.Order, h.Seats, err)
+		}
+	}
+	counts(t, verify(t, inv, "s1"), 1, 1, 2)
+
+	for range 2 {
+		if err := inv.Return(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	counts(t, verify(t, inv, "s1"), 3, 1, 0)
+
+	// Sold again, to someone else, and returned again.
+	d := hold(t, "s1", "d", t0, "A2", "A1")
+	if err := inv.Hold(ctx, hold(t, "s1", "e", t0, "A1", "A3")); err == nil {
+		t.Fatal("a held seat was held again")
+	}
+	if err := inv.Hold(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	if err := inv.Sell(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	counts(t, verify(t, inv, "s1"), 1, 1, 2)
+	if err := inv.Return(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	if err := inv.Sell(ctx, held); err != nil {
+		t.Fatal(err)
+	}
+	tally := verify(t, inv, "s1")
+	counts(t, tally, 3, 0, 1)
+	if tally.Seats["A1"] != Free || tally.Seats["A3"] != Sold {
+		t.Fatalf("seats %v", tally.Seats)
+	}
+	if err := inv.Close(ctx, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	if left, _ := ledger.ListAccountsOf(ctx, inv.ledger, SalePrefix("s1")); len(left) > 0 {
+		t.Fatalf("%d accounts left after closing", len(left))
+	}
+}
+
 func TestExpire(t *testing.T) {
 	ctx := context.Background()
 	l := ledger.NewMemory()
@@ -613,6 +677,13 @@ func TestChecksCatchBrokenInventories(t *testing.T) {
 	if err := inv.Sell(ctx, a); err != nil {
 		t.Fatal(err)
 	}
+	// c bought A4 and returned it.
+	c := hold(t, "s1", "c", t0, "A4")
+	for _, op := range []func(context.Context, Hold) error{inv.Hold, inv.Sell, inv.Return} {
+		if err := op(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+	}
 	accounts, _ := ledger.ListAccountsOf(ctx, mem, SalePrefix("s1"))
 	transfers, _ := inv.Transfers(ctx, "s1")
 	if _, err := TallyOf("s1", accounts); err != nil {
@@ -631,7 +702,11 @@ func TestChecksCatchBrokenInventories(t *testing.T) {
 		return -1
 	}
 	for name, mutate := range map[string]func([]ledger.Account){
-		"seat funded twice": func(a []ledger.Account) { a[find("s.A4")].CreditsPosted = 2 },
+		"seat funded twice": func(a []ledger.Account) { a[find("s.A4")].CreditsPosted = 3 },
+		"return unsold":     func(a []ledger.Account) { a[find("s.A4")].DebitsPosted = 0 },
+		"returned held":     func(a []ledger.Account) { a[find("s.A4")].DebitsPending = 1; a[find("s.A4")].DebitsPosted = 2 },
+		"sold and held":     func(a []ledger.Account) { a[find("s.A1")].DebitsPending = 1 },
+		"return lost":       func(a []ledger.Account) { a[find("sold")].DebitsPosted = 0 },
 		"seat sold twice":   func(a []ledger.Account) { a[find("s.A1")].DebitsPosted = 2 },
 		"seat without flag": func(a []ledger.Account) { a[find("s.A4")].Flags = 0 },
 		"sold count":        func(a []ledger.Account) { a[find("sold")].CreditsPosted = 1 },
@@ -647,7 +722,7 @@ func TestChecksCatchBrokenInventories(t *testing.T) {
 			t.Errorf("%s: tally passes", name)
 		}
 	}
-	seats := map[string]int{"a": 2, "b": 1}
+	seats := map[string]int{"a": 2, "b": 1, "c": 1}
 	findTransfer := func(id string) int {
 		for j, t := range transfers {
 			if t.ID == id {
@@ -689,6 +764,24 @@ func TestChecksCatchBrokenInventories(t *testing.T) {
 			return tr
 		},
 		"hold made later": func(tr []ledger.Transfer) []ledger.Transfer { tr[hold("a", 1)].Seq += 100; return tr },
+		"return of a hold": func(tr []ledger.Transfer) []ledger.Transfer {
+			r := tr[findTransfer(returnID("s1", "c", 1, 0))]
+			r.ID, r.Credit = returnID("s1", "b", 1, 0), tr[hold("b", 0)].Debit
+			return append(tr, r)
+		},
+		"returned twice": func(tr []ledger.Transfer) []ledger.Transfer {
+			r := tr[findTransfer(returnID("s1", "c", 1, 0))]
+			return append(tr, r)
+		},
+		"return elsewhere": func(tr []ledger.Transfer) []ledger.Transfer {
+			tr[findTransfer(returnID("s1", "c", 1, 0))].Credit = tr[hold("b", 0)].Debit
+			return tr
+		},
+		"sold seat held": func(tr []ledger.Transfer) []ledger.Transfer {
+			// b holds A1 after a bought it, and a returned nothing.
+			tr[hold("b", 0)].Debit = tr[hold("a", 0)].Debit
+			return tr
+		},
 		"stranger": func(tr []ledger.Transfer) []ledger.Transfer {
 			return append(tr, ledger.Transfer{ID: SalePrefix("s1") + "q.1"})
 		},

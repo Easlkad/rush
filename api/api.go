@@ -1,0 +1,317 @@
+// Package api is rush's public HTTP API, and the receiver of settle's
+// webhooks. Buyers authenticate with the bearer token POST /v1/buyers
+// gives them; making an order takes an Idempotency-Key.
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/Easlkad/rush/inventory"
+	"github.com/Easlkad/rush/order"
+)
+
+// HooksPath is where settle delivers its webhooks, followed by the
+// session's ID.
+const HooksPath = "/hooks/settle"
+
+type Options struct {
+	// AdminToken, if set, lets its bearer open sales.
+	AdminToken string
+}
+
+type server struct {
+	Options
+	svc    *order.Service
+	logger *slog.Logger
+}
+
+// New returns rush's handler.
+func New(svc *order.Service, logger *slog.Logger, o Options) http.Handler {
+	s := &server{Options: o, svc: svc, logger: logger}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok\n")) })
+	mux.HandleFunc("POST /v1/buyers", s.newBuyer)
+	mux.HandleFunc("POST /v1/sales", s.openSale)
+	mux.HandleFunc("GET /v1/sales/{id}", s.sale)
+	mux.HandleFunc("POST /v1/orders", s.auth(s.createOrder))
+	mux.HandleFunc("GET /v1/orders", s.auth(s.orders))
+	mux.HandleFunc("GET /v1/orders/{id}", s.auth(s.order))
+	mux.HandleFunc("POST /v1/orders/{id}/pay", s.auth(s.pay))
+	mux.HandleFunc("POST /v1/orders/{id}/cancel", s.auth(s.cancel))
+	mux.HandleFunc("POST /v1/orders/{id}/refund", s.auth(s.refund))
+	mux.HandleFunc("POST /v1/tickets/admit", s.admit)
+	mux.Handle("POST "+HooksPath+"/{session}", svc.Receiver().Handler(HooksPath))
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		writeError(w, http.StatusNotFound, "not_found", "no such route", nil)
+	})
+	return mux
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, code, message string, extra map[string]any) {
+	e := map[string]any{"code": code, "message": message}
+	for k, v := range extra {
+		e[k] = v
+	}
+	writeJSON(w, status, map[string]any{"error": e})
+}
+
+// fail answers an error of the service.
+func (s *server) fail(w http.ResponseWriter, r *http.Request, err error) {
+	var (
+		invalid *order.InvalidError
+		limit   *order.LimitError
+		state   *order.StateError
+		used    *order.UsedError
+	)
+	switch {
+	case errors.As(err, &invalid):
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error(), nil)
+	case errors.Is(err, order.ErrUnauthorized):
+		writeError(w, http.StatusUnauthorized, "unauthorized", err.Error(), nil)
+	case errors.Is(err, order.ErrNotFound):
+		writeError(w, http.StatusNotFound, "not_found", err.Error(), nil)
+	case errors.Is(err, order.ErrKeyReused):
+		writeError(w, http.StatusUnprocessableEntity, "idempotency_key_reused", err.Error(), nil)
+	case errors.Is(err, order.ErrSaleNotOpen):
+		writeError(w, http.StatusConflict, "sale_not_open", err.Error(), nil)
+	case errors.As(err, &limit):
+		writeError(w, http.StatusConflict, "seat_limit", err.Error(), map[string]any{"limit": limit.Max, "have": limit.Have})
+	case errors.As(err, &state):
+		writeError(w, http.StatusConflict, "invalid_state", err.Error(), nil)
+	case errors.Is(err, order.ErrExpired):
+		writeError(w, http.StatusConflict, "reservation_expired", err.Error(), nil)
+	case errors.Is(err, order.ErrTicketUsed):
+		writeError(w, http.StatusConflict, "ticket_used", err.Error(), nil)
+	case errors.Is(err, order.ErrForged):
+		writeError(w, http.StatusNotFound, "not_a_ticket", err.Error(), nil)
+	case errors.Is(err, order.ErrRevoked):
+		writeError(w, http.StatusConflict, "ticket_revoked", err.Error(), nil)
+	case errors.As(err, &used):
+		writeError(w, http.StatusConflict, "ticket_already_used", err.Error(), map[string]any{"used_at": used.At})
+	case errors.Is(err, context.DeadlineExceeded):
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "rush did not finish in time; try again", nil)
+	default:
+		s.logger.Error("request failed", "method", r.Method, "path", r.URL.Path, "err", err)
+		writeError(w, http.StatusInternalServerError, "internal", "something went wrong", nil)
+	}
+}
+
+// decode reads a JSON body of a known shape.
+func decode(w http.ResponseWriter, r *http.Request, v any) bool {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "the body is not the JSON wanted: "+err.Error(), nil)
+		return false
+	}
+	return true
+}
+
+func bearer(r *http.Request) string {
+	token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	return token
+}
+
+type buyerKey struct{}
+
+func (s *server) auth(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		b, err := s.svc.Authenticate(r.Context(), bearer(r))
+		if err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		h(w, r.WithContext(context.WithValue(r.Context(), buyerKey{}, b)))
+	}
+}
+
+func buyer(r *http.Request) order.Buyer { return r.Context().Value(buyerKey{}).(order.Buyer) }
+
+func (s *server) newBuyer(w http.ResponseWriter, r *http.Request) {
+	b, token, err := s.svc.NewBuyer(r.Context())
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"id": b.ID, "token": token, "expires_at": b.ExpiresAt})
+}
+
+func (s *server) openSale(w http.ResponseWriter, r *http.Request) {
+	if s.AdminToken == "" || bearer(r) != s.AdminToken {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "opening a sale takes the admin token", nil)
+		return
+	}
+	var in struct {
+		Title  string `json:"title"`
+		Venue  string `json:"venue"`
+		Rows   int    `json:"rows"`
+		PerRow int    `json:"per_row"`
+		Price  int64  `json:"price"`
+	}
+	if !decode(w, r, &in) {
+		return
+	}
+	sale, err := s.svc.OpenSale(r.Context(), order.NewSale{Title: in.Title, Venue: in.Venue, Rows: in.Rows, PerRow: in.PerRow, Price: in.Price})
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, sale)
+}
+
+// saleView is a sale with its seats as the inventory counts them.
+type saleView struct {
+	order.Sale
+	Capacity int                            `json:"capacity"`
+	Free     int                            `json:"free"`
+	Held     int                            `json:"held"`
+	Sold     int                            `json:"sold"`
+	SeatMap  map[string]inventory.SeatState `json:"seat_map"`
+}
+
+func (s *server) sale(w http.ResponseWriter, r *http.Request) {
+	sale, err := s.svc.Sale(r.Context(), r.PathValue("id"))
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	v := saleView{Sale: sale}
+	if sale.Status == "open" {
+		t, err := s.svc.Seats(r.Context(), sale.ID)
+		if err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		v.Capacity, v.Free, v.Held, v.Sold, v.SeatMap = t.Capacity, t.Free, t.Held, t.Sold, t.Seats
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+// orderView is an order with its timeline and its tickets.
+type orderView struct {
+	order.Order
+	Timeline []order.Event  `json:"timeline"`
+	Tickets  []order.Ticket `json:"tickets"`
+}
+
+func (s *server) view(ctx context.Context, o order.Order) (orderView, error) {
+	v := orderView{Order: o}
+	var err error
+	if v.Timeline, err = s.svc.Timeline(ctx, o.ID); err != nil {
+		return v, err
+	}
+	v.Tickets, err = s.svc.Tickets(ctx, o.ID)
+	return v, err
+}
+
+func (s *server) answer(w http.ResponseWriter, r *http.Request, status int, o order.Order, err error) {
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	v, err := s.view(r.Context(), o)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, status, v)
+}
+
+func (s *server) createOrder(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Sale  string   `json:"sale"`
+		Seats []string `json:"seats"`
+	}
+	if !decode(w, r, &in) {
+		return
+	}
+	o, created, err := s.svc.CreateOrder(r.Context(), buyer(r), r.Header.Get("Idempotency-Key"), order.NewOrder{Sale: in.Sale, Seats: in.Seats})
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	switch {
+	case o.Status == order.Rejected:
+		code, seat, _ := strings.Cut(o.Reason, ":")
+		v, err := s.view(r.Context(), o)
+		if err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		extra := map[string]any{"order": v}
+		if seat != "" {
+			extra["seat"] = seat
+		}
+		writeError(w, http.StatusConflict, code, "the order did not get its seats", extra)
+	case o.Status == order.Holding:
+		// The inventory did not answer: the same request again finds out.
+		s.answer(w, r, http.StatusAccepted, o, nil)
+	case created:
+		s.answer(w, r, http.StatusCreated, o, nil)
+	default:
+		s.answer(w, r, http.StatusOK, o, nil)
+	}
+}
+
+func (s *server) orders(w http.ResponseWriter, r *http.Request) {
+	os, err := s.svc.Orders(r.Context(), buyer(r))
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": os})
+}
+
+func (s *server) order(w http.ResponseWriter, r *http.Request) {
+	o, err := s.svc.Order(r.Context(), buyer(r), r.PathValue("id"))
+	s.answer(w, r, http.StatusOK, o, err)
+}
+
+func (s *server) pay(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Scenario string `json:"scenario"`
+	}
+	if r.ContentLength != 0 && !decode(w, r, &in) {
+		return
+	}
+	o, err := s.svc.Pay(r.Context(), buyer(r), r.PathValue("id"), in.Scenario)
+	s.answer(w, r, http.StatusAccepted, o, err)
+}
+
+func (s *server) cancel(w http.ResponseWriter, r *http.Request) {
+	o, err := s.svc.Cancel(r.Context(), buyer(r), r.PathValue("id"))
+	s.answer(w, r, http.StatusOK, o, err)
+}
+
+func (s *server) refund(w http.ResponseWriter, r *http.Request) {
+	o, err := s.svc.Refund(r.Context(), buyer(r), r.PathValue("id"))
+	s.answer(w, r, http.StatusAccepted, o, err)
+}
+
+func (s *server) admit(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Code string `json:"code"`
+	}
+	if !decode(w, r, &in) {
+		return
+	}
+	t, err := s.svc.Admit(r.Context(), in.Code)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"admitted": true, "ticket": t, "at": time.Now().UTC()})
+}

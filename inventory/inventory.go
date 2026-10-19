@@ -18,6 +18,9 @@
 // Once a hold's deadline has passed, Expire releases it; until then it can
 // still be sold. Exactly one of selling and releasing wins.
 //
+// A refunded order returns its seats: each goes back from the sold account
+// to its seat, which is free again and can be sold to someone else.
+//
 // Every ID is derived from the sale, the order and the seat, so a write
 // whose outcome is unknown is sent again unchanged and repeats nothing.
 package inventory
@@ -133,8 +136,9 @@ func validName(s string, max int, dashes bool) bool {
 // The ledger's names for a sale's accounts and transfers, all under
 // SalePrefix: accounts venue, sold, booked, ready and s.<seat>; transfers
 // f.<seat> (funding), o.<order> (the order's marker), h.<order>.<n>.<i>
-// (hold of the i-th of the order's n seats), p.… and v.… with the same
-// suffix (its sale and its release) and x.… (sweeps when the sale closes).
+// (hold of the i-th of the order's n seats), p.…, v.… and r.… with the
+// same suffix (its sale, its release and its return) and x.… (sweeps when
+// the sale closes).
 
 // SalePrefix starts the IDs of everything the sale keeps in the ledger.
 func SalePrefix(sale string) string { return Prefix + sale + ":" }
@@ -151,6 +155,9 @@ func holdsPrefix(sale string) string     { return SalePrefix(sale) + "h." }
 func holdID(sale, order string, n, i int) string { return settleID("h", sale, order, n, i) }
 func postID(sale, order string, n, i int) string { return settleID("p", sale, order, n, i) }
 func voidID(sale, order string, n, i int) string { return settleID("v", sale, order, n, i) }
+func returnID(sale, order string, n, i int) string {
+	return settleID("r", sale, order, n, i)
+}
 
 func settleID(kind, sale, order string, n, i int) string {
 	return fmt.Sprintf("%s%s.%s.%d.%d", SalePrefix(sale), kind, order, n, i)
@@ -304,6 +311,8 @@ func (s SeatState) String() string {
 	return ""
 }
 
+func (s SeatState) MarshalText() ([]byte, error) { return []byte(s.String()), nil }
+
 // Tally is a sale's seats as the ledger holds them.
 type Tally struct {
 	// Ready: the sale has opened. Before, the seats made so far are
@@ -319,8 +328,9 @@ type Tally struct {
 }
 
 // TallyOf counts a sale's seats from its accounts, checking that they add
-// up: every seat funded once and either free, held or sold, the sold
-// account holding exactly the held and sold seats, and the venue having
+// up: every seat funded once, given back once per sale it was returned
+// from, and either free, held or sold, the sold account holding exactly
+// the held and sold seats, and the venue having
 // funded exactly the seats there are and the orders' markers. An error
 // means the inventory is broken.
 func TallyOf(sale string, accounts []ledger.Account) (Tally, error) {
@@ -358,7 +368,7 @@ func TallyOf(sale string, accounts []ledger.Account) (Tally, error) {
 		}
 		return t, nil
 	}
-	if venue.CreditsPosted > 0 || sold.DebitsPosted > 0 || booked.DebitsPosted > 0 {
+	if venue.CreditsPosted > 0 || booked.DebitsPosted > 0 {
 		return Tally{Closing: true}, nil
 	}
 	for _, st := range t.Seats {
@@ -375,9 +385,10 @@ func TallyOf(sale string, accounts []ledger.Account) (Tally, error) {
 	switch {
 	case venue.DebitsPosted != uint64(t.Capacity)+booked.CreditsPosted || venue.DebitsPending+venue.CreditsPending > 0:
 		return Tally{}, fmt.Errorf("inventory: venue paid out %d, there are %d seats and %d booked", venue.DebitsPosted, t.Capacity, booked.CreditsPosted)
-	case sold.CreditsPending != uint64(t.Held) || sold.CreditsPosted != uint64(t.Sold) || sold.DebitsPending > 0:
-		return Tally{}, fmt.Errorf("inventory: sold account holds %d and has %d, seats say %d held and %d sold",
-			sold.CreditsPending, sold.CreditsPosted, t.Held, t.Sold)
+	case sold.CreditsPending != uint64(t.Held) || sold.DebitsPosted > sold.CreditsPosted ||
+		sold.CreditsPosted-sold.DebitsPosted != uint64(t.Sold) || sold.DebitsPending > 0:
+		return Tally{}, fmt.Errorf("inventory: sold account holds %d and has %d-%d, seats say %d held and %d sold",
+			sold.CreditsPending, sold.CreditsPosted, sold.DebitsPosted, t.Held, t.Sold)
 	case booked.CreditsPending+booked.DebitsPending > 0 || booked.CreditsPosted < uint64(t.Held+t.Sold):
 		return Tally{}, fmt.Errorf("inventory: %d booked for %d held and %d sold seats", booked.CreditsPosted, t.Held, t.Sold)
 	case t.Free+t.Held+t.Sold != t.Capacity:
@@ -386,18 +397,24 @@ func TallyOf(sale string, accounts []ledger.Account) (Tally, error) {
 	return t, nil
 }
 
+// seatState reads a seat's account: credited once when funded and once
+// per return, debited once per sale. A seat is sold when it was credited
+// as often as it was sold, and otherwise free or held.
 func seatState(a ledger.Account) (SeatState, error) {
 	switch {
 	case a.Flags != ledger.DebitsMustNotExceedCredits:
 		return 0, fmt.Errorf("flags %d", a.Flags)
-	case a.CreditsPosted != 1 || a.CreditsPending != 0:
-		return 0, fmt.Errorf("funded %d (+%d pending), not once", a.CreditsPosted, a.CreditsPending)
-	case a.DebitsPosted+a.DebitsPending > 1:
-		return 0, fmt.Errorf("%d sold and %d held", a.DebitsPosted, a.DebitsPending)
+	case a.CreditsPending != 0 || a.CreditsPosted == 0 || a.DebitsPosted > a.CreditsPosted || a.CreditsPosted-a.DebitsPosted > 1:
+		return 0, fmt.Errorf("funded or returned %d (+%d pending) and sold %d times", a.CreditsPosted, a.CreditsPending, a.DebitsPosted)
+	case a.CreditsPosted == a.DebitsPosted:
+		if a.DebitsPending > 0 {
+			return 0, fmt.Errorf("sold and held %d more times", a.DebitsPending)
+		}
+		return Sold, nil
+	case a.DebitsPending > 1:
+		return 0, fmt.Errorf("held %d times", a.DebitsPending)
 	case a.DebitsPending == 1:
 		return Held, nil
-	case a.DebitsPosted == 1:
-		return Sold, nil
 	}
 	return Free, nil
 }
@@ -406,8 +423,9 @@ func seatState(a ledger.Account) (SeatState, error) {
 // made: every order's marker made with all of its holds, each one unit of
 // a distinct seat to the sold account and carrying the marker's deadline;
 // an order's holds sold or released together; a hold sold exactly when its
-// sale was made and released exactly when its release was; and no seat
-// sold twice or held twice at once.
+// sale was made and released exactly when its release was; a return only
+// of a sold hold's seat, once; and every hold made on a seat that was
+// neither held nor sold, or sold and returned since.
 func CheckHolds(sale string, transfers []ledger.Transfer) error {
 	prefix := SalePrefix(sale)
 	type order struct {
@@ -418,8 +436,10 @@ func CheckHolds(sale string, transfers []ledger.Transfer) error {
 	}
 	orders := map[string]*order{}
 	var names []string
-	holds := map[string]bool{}
+	holds := map[string]ledger.Transfer{}
 	settlements := map[string]ledger.TransferFlags{}
+	// The hold a seat is held or sold by, as of the transfer read.
+	heldBy, soldBy := map[string]string{}, map[string]string{}
 	for _, t := range transfers {
 		name, ok := strings.CutPrefix(t.ID, prefix)
 		if !ok {
@@ -453,12 +473,19 @@ func CheckHolds(sale string, transfers []ledger.Transfer) error {
 			case len(o.holds) > 0 && t.Seq != o.seq+uint64(len(o.holds)), len(o.holds) == 0 && t.Seq != o.marker.Seq+1:
 				return fmt.Errorf("inventory: hold %s was not made with its order's marker", t.ID)
 			}
+			if other, ok := heldBy[t.Debit]; ok {
+				return fmt.Errorf("inventory: %s is held by both %s and %s", t.Debit, other, t.ID)
+			}
+			if other, ok := soldBy[t.Debit]; ok {
+				return fmt.Errorf("inventory: %s is held by %s while sold by %s", t.Debit, t.ID, other)
+			}
 			if len(o.holds) == 0 {
 				o.seq = t.Seq
 			}
 			o.seats[t.Debit] = true
 			o.holds = append(o.holds, t)
-			holds[t.ID] = true
+			holds[t.ID] = t
+			heldBy[t.Debit] = t.ID
 		case "p", "v":
 			want := ledger.PostPending
 			if kind == "v" {
@@ -467,18 +494,33 @@ func CheckHolds(sale string, transfers []ledger.Transfer) error {
 			if t.Flags != want || t.PendingID != prefix+"h."+rest {
 				return fmt.Errorf("inventory: %s does not settle its hold: %+v", t.ID, t)
 			}
-			if !holds[t.PendingID] {
+			h, ok := holds[t.PendingID]
+			if !ok {
 				return fmt.Errorf("inventory: %s settles a hold made after it", t.ID)
 			}
 			if other, ok := settlements[t.PendingID]; ok {
 				return fmt.Errorf("inventory: hold %s settled twice (%d, %d)", t.PendingID, other, t.Flags)
 			}
 			settlements[t.PendingID] = t.Flags
+			delete(heldBy, h.Debit)
+			if kind == "p" {
+				soldBy[h.Debit] = h.ID
+			}
+		case "r":
+			h, ok := holds[prefix+"h."+rest]
+			switch {
+			case !ok || settlements[h.ID] != ledger.PostPending:
+				return fmt.Errorf("inventory: %s returns a hold not sold before it", t.ID)
+			case t.Flags != 0 || t.Amount != 1 || t.Debit != soldID(sale) || t.Credit != h.Debit:
+				return fmt.Errorf("inventory: %s does not return %s's seat: %+v", t.ID, h.ID, t)
+			case soldBy[h.Debit] != h.ID:
+				return fmt.Errorf("inventory: %s returns %s, which %s does not have", t.ID, h.Debit, h.ID)
+			}
+			delete(soldBy, h.Debit)
 		default:
 			return fmt.Errorf("inventory: unknown transfer %s", t.ID)
 		}
 	}
-	seatSold, seatHeld := map[string]string{}, map[string]string{}
 	for _, name := range names {
 		o := orders[name]
 		if uint64(len(o.holds)) != o.marker.Amount {
@@ -498,13 +540,8 @@ func CheckHolds(sale string, transfers []ledger.Transfer) error {
 			case t.State != o.holds[0].State:
 				return fmt.Errorf("inventory: order %s is split: %s %s, %s %s", name, o.holds[0].ID, o.holds[0].State, t.ID, t.State)
 			}
-			if m := map[ledger.State]map[string]string{ledger.Posted: seatSold, ledger.Open: seatHeld}[t.State]; m != nil {
-				if other, ok := m[t.Debit]; ok {
-					return fmt.Errorf("inventory: %s is %s by both %s and %s", t.Debit, t.State, other, t.ID)
-				}
-				m[t.Debit] = t.ID
-			}
 		}
+
 	}
 	return nil
 }
