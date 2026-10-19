@@ -1,0 +1,22 @@
+# Development database for rush's integration tests, and for the settle
+# they start:
+#   DATABASE_URL=postgres://rush:rush@127.0.0.1:55436/rush?sslmode=disable
+name: rush
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: rush
+      POSTGRES_PASSWORD: rush
+      POSTGRES_DB: rush
+    ports:
+      - "127.0.0.1:${RUSH_POSTGRES_PORT:-55436}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rush -d rush"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+volumes:
+  postgres_data:
