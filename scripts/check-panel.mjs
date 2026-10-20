@@ -80,14 +80,17 @@ try {
   await noOverflow('start page at 400px');
   await screenshot('panel-start-400.png');
 
-  // Start a sale, or wait for the one under way to end and its cooldown.
-  await until(`!document.getElementById("start").disabled || ${status}==="open"`, 15 * 60e3, 'a sale may start');
-  if (await evaluate(`${status}!=="open"`)) await click('#start');
+  // Start a sale of its own: one under way (seats gone, buyers inside) is
+  // waited out, and its cooldown.
+  await until('!document.getElementById("start").disabled', 15 * 60e3, 'a sale may start');
+  await click('#start');
   await until(`${status}==="open"`, 20000, 'the sale is open');
   await click('#join');
   await until('document.querySelectorAll(".seat").length>0', 5000, 'the seat map');
 
   // Kill the leader while the buyers arrive; cut the webhooks off.
+  // A kill a minute ago (an earlier run at this sale) holds the next one back.
+  await until(`${text('#leader-hint')}===""`, 90000, 'the leader may be killed');
   const oldLeader = await evaluate(text('#lead'));
   await click('[data-fault="leader"]');
   await until(`${text('#fault-result')}.includes("Killed node")`, 10000, 'leader killed');
@@ -114,6 +117,7 @@ try {
   await until(`${text('#od-settle')}.includes("captured")`, 10000, 'settle\'s own timeline');
 
   // A ticket at the door, twice.
+  await until('document.querySelector("#od-tickets button")', 10000, 'the ticket shown');
   await evaluate('[...document.querySelectorAll("#od-tickets button")][0].click()');
   await click('#admit button[type=submit]');
   await until(`${text('#door-result')}.startsWith("Welcome")`, 10000, 'let in at the door');

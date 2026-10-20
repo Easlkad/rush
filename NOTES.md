@@ -1,11 +1,19 @@
 # NOTES — rush
 
 ## Durum (2026-10-20)
-Aşama 1–5 bitti, commit edildi. Sıradaki: **Aşama 6 (vitrin entegrasyonu)**, showcase PROJECT.md → "Yeni demo ekleme (kontrol listesi)". Aşama 6 için hazır notlar Aşama 5 bölümünün sonunda ("Aşama 6'ya").
+**Proje yerelde bitti** (Aşama 1–6). Vitrinde yerel :8090, deploy kullanıcıda (showcase NOTES → "rush — bitti" ve "rush deploy notu"). Sıradaki proje: `D:\Personal\trail`.
 
 Bağlam: settle (`D:\Personal\settle`) yerelde bitti. rush onun müşterisi. settle NOTES ve showcase NOTES → "settle — bitti" bölümünü oku (ledger ölçümleri: ~4 KB/ödeme, lider CPU'su, Postgres bağlantı bütçesi 50).
 
 Komutlar: dev DB `wsl -e bash -c 'cd /mnt/d/Personal/rush && docker compose up -d --wait'` (port 55436, rush/rush/rush). Testler Windows'tan: `DATABASE_URL=postgres://rush:rush@127.0.0.1:55436/rush?sslmode=disable go test ./...` (DATABASE_URL yoksa DB/settle testleri atlanır; gerçek düğüm testi ~6 sn, sim ~12 sn, settle testleri ~1 dk; `-short` gerçek düğüm testini, 30 sn'lik settle çökme testini ve `TestCrashes`'i atlar; `api` testleri ~1 dk; `load.TestRush` ~80 sn, `-short` atlar; tüm paketler paralel ~1,5 dk). gofmt + vet + race: `wsl -e bash -c 'cd /mnt/d/Personal/rush && COUNT=3 ./scripts/verify.sh'` (Docker'da `golang:1.27.2`, `--network host`; `../quorum`, `../relay`, `../conveyor`, `../throttle`, `../settle` mount edilir; Windows'ta 64-bit gcc yok). Uzun sim: `QUORUM_SEEDS=300 go test -timeout 0 -run TestSim ./inventory/` (~3 dk). Yerel tam yığın: `bash scripts/dev.sh [dizin]` (3 supervisor'lı defter düğümü 7301–7303 / admin 7401–7403, settle :8089 + bankası :8092 + webhook alıcısı :8093, rush-load :8091, rush :8090; iki dev DB de açık olmalı: rush 55436, settle 55435). Tarayıcı kontrolü (yığın açıkken): `node scripts/check-panel.mjs` (~4–6 dk, gerçek satış; görseller `.artifacts/`).
+
+## Aşama 6 (vitrin entegrasyonu), 2026-10-20
+Kullanıcı kararları: Postgres `max_connections` 80 (rush rolü 24, havuz 20); alıcı oluşturma limiti **rush içinde**, IP başına; site'de rush ilk kart, diyagramda settle'ın üstünde; ölçümden sonra showcase Postgres 384 MB + 1.0 CPU. Ayrıntılar, ölçümler ve deploy notu showcase NOTES → "rush — bitti".
+
+- **rush'ta**: `api.Options{BuyerLimit, ClientKey, LoadToken}`: `POST /v1/buyers` istemci başına (gateway'in `X-Real-IP`'si, yalnız güvenilen ağlardan) 429 `rate_limited` + Retry-After; `LoadToken` taşıyan istekler (rush-load'un alıcıları, `load.Config.Token` = `RUSH_LOAD_TOKEN`) muaf. cmd: `-buyer-limit 20 -buyer-window 10m -client-ip-header -trusted-proxies`. `api.TestBuyerLimit`. Panel: "Start" düğmesi satış durumu gelene kadar kapalı. `check-panel.mjs`: kendi satışını açar (devam edeni bekler), lider öldürmeden önce cooldown'u, kapıdan önce bilet düğmesini bekler.
+- **Vitrinde**: tek imaj (`/rush`, `/rush-load`), `rush` + `rush-load` + `rush-db`, settle'a `-platform rush=http://rush:8080/hooks/settle -platform-sessions 3`, gateway route, pulse 3 hedef, `check-rush.mjs`. Konteyner içinde iki servis de `:8080` dinler.
+- **Sonuç**: tam showcase `verify.sh` + `check-rush/settle/pulse.mjs` PASS; iki tam satış 394/400 ve 362/400, fazla satış / çift ödeme / sızan hold 0, mutabakat temiz. rush en çok 46 MiB, rush-load 65 MiB, ledger düğümleri ≤ 26 MiB; darboğaz Postgres (256 MB'ta 247 MiB, 0.5 CPU'da sınır; 72/80 bağlantı) → 384 MB / 1.0 CPU, `pids_limit` 128 (her bağlantı bir süreç; 64'te fork hatası).
+- **Ders**: quorum'un `sim/simtest/lincheck` köke taşındığında (Aşama 1) quorumdemo ve settledemo imajları kırılmıştı, fark edilmedi; vitrin build'i başka repoda paket taşıyınca da koşulmalı.
 
 ## Aşama 5 (mutabakat + panel), 2026-10-20
 Kullanıcı kararları (hepsi önerilen): satış **tükenince ya da 10 dk'da** kapanır (+ kimse gelmezse `idle`), kapanışta son mutabakat, defter purge, settle oturumu biter, sonuç özeti kalır, ziyaretçi verisi 1 saat sonra silinir; **rush, rush-load'u çağırır, 2000 sabit**; mutabakat **güvenlileri düzeltir**, gerisini raporlar; lider öldürme **rush'ın kendi supervisor erişimiyle** (paylaşılan küme: settle'ın ödemeleri de etkilenir). Benim seçimlerim: panel İngilizce, settle paneliyle aynı iskelet; mutabakat `order` paketinde (iç yardımcıları kullanıyor, ayrı `reconcile` paketi yok).
@@ -85,10 +93,10 @@ Kullanıcı kararları: **numaralı koltuk, 400** (Karar 2); **settle'ın ledger
 - Satış, uçuşta sipariş kalmayınca (ya da `closeWait` sonra) kapanır; `Close` ile geç `Return` yarışmaz. Takılı bir sipariş (`stuck_order`) varken kapanırsa settle oturumu bittiği için iadesi artık yapılamaz: raporlanır, elle bakılır.
 - `charge` adımı MaxAttempts'i tüketirse settle'daki ödeme mutabakatta açıklamadaki sipariş ID'siyle bulunur (`payment_unrecorded`) ve alınmışsa iade edilir (Aşama 5).
 - Kapanıştan `KeepFor` sonra siparişler, biletler, sıra, throttle satırı ve siparişsiz süresi dolmuş alıcılar silinir. Hiç sipariş vermemiş alıcılar bir sonraki purge'de gider; satış satırları ve özetleri kalır (küçük, ziyaretçi verisi değil).
-- `POST /v1/buyers` IP limiti gateway'de (Aşama 6). rush-load iç ağdan doğrudan rush'a gider (gateway'in IP limitine takılmaz), ama sıra, giriş ve alıcı hız limiti ona da aynen uygulanır.
+- `POST /v1/buyers` IP başına rush'ta sınırlı (20 / 10 dk). rush-load iç ağdan doğrudan rush'a gider ve token'ıyla bu limitten muaf, ama sıra, giriş ve alıcı hız limiti ona da aynen uygulanır.
 - Reddedilen her sipariş (ucuz red dışında) bir sipariş satırı + defter yazması + süre dolma işi bırakıyor; çok yoğun `seat_taken`'de asıl maliyet bu. Kabul hızı içerideki alıcı sayısını sınırlıyor (25/sn × giriş 3 dk ≈ en çok 4500 içeride).
 - Sıra yalnız biri sorarken ilerliyor; kova kapasitesi (Burst) kimse sormazken biriken kabulü sınırlar.
-- `cmd/rush` ve `rush-load` yerelde `scripts/dev.sh` ile gerçek defter ve settle'la çalıştırıldı, tarayıcıyla sınandı (Aşama 5). Compose'da Aşama 6'da.
+- `cmd/rush` ve `rush-load` yerelde `scripts/dev.sh` ile gerçek defter ve settle'la çalıştırıldı, tarayıcıyla sınandı (Aşama 5). Vitrinde compose ile de (Aşama 6).
 - Satış sonunda birkaç düzine koltuk satılmadan kalabiliyor (sanal alıcılar en çok 5 denemede vazgeçiyor); satış `idle` ile kapanıyor. İstenirse rush-load'un deneme sayısı artırılabilir.
 - Bir ziyaretçinin satışı herkesin satışı: hata enjeksiyonları (lider, webhook) satış başına değil global, cooldown'lu.
 - Ledger belleği: satış başına 402 hesap + 400 fonlama + her başarılı hold için 1 işaret + n hold (+ post/void). 5 sn'lik yoğun testte ~2,1k transfer. Satış kapanınca purge ediliyor. Gerçek ölçüm Aşama 6'da (settle ile paylaşılan 96 MB / 0,5 CPU düğümlerde).
