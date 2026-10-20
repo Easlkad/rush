@@ -35,6 +35,9 @@ type Config struct {
 	Seed uint64
 	// Client, if set, makes the requests.
 	Client *http.Client
+	// Token, if set, is rush's load token, sent when making buyers so that
+	// rush's limit on making them per client spares the run.
+	Token string
 }
 
 // MaxBuyers bounds a run.
@@ -306,7 +309,7 @@ func unexpected(what string, a answer) error {
 }
 
 func (b *buyer) run(ctx context.Context) error {
-	a, err := b.send(ctx, "POST", "/v1/buyers", "", nil, nil, false)
+	a, err := b.send(ctx, "POST", "/v1/buyers", b.Token, nil, nil, false)
 	if err != nil {
 		return err
 	}

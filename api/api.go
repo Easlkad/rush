@@ -7,6 +7,7 @@ package api
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -23,6 +24,7 @@ import (
 	"github.com/Easlkad/rush/order"
 	"github.com/Easlkad/rush/queue"
 	"github.com/Easlkad/throttle"
+	"github.com/Easlkad/throttle/throttlehttp"
 )
 
 // HooksPath is where settle delivers its webhooks, followed by the
@@ -48,6 +50,12 @@ type Options struct {
 	// ReconcileCooldown is how long after one reconciliation a buyer may
 	// ask for the next.
 	ReconcileCooldown time.Duration
+	// BuyerLimit, if set, limits making buyers per client, keyed by
+	// ClientKey (the peer's address if nil). Requests bearing LoadToken,
+	// the virtual buyers', are not held to it.
+	BuyerLimit throttle.Limiter
+	ClientKey  throttlehttp.KeyFunc
+	LoadToken  string
 }
 
 type server struct {
@@ -204,6 +212,22 @@ func (s *server) auth(h http.HandlerFunc) http.HandlerFunc {
 func buyer(r *http.Request) order.Buyer { return r.Context().Value(buyerKey{}).(order.Buyer) }
 
 func (s *server) newBuyer(w http.ResponseWriter, r *http.Request) {
+	if s.BuyerLimit != nil && (s.LoadToken == "" || subtle.ConstantTimeCompare([]byte(bearer(r)), []byte(s.LoadToken)) != 1) {
+		key := s.ClientKey
+		if key == nil {
+			key = throttlehttp.RemoteIP
+		}
+		res, err := s.BuyerLimit.Allow(r.Context(), key(r))
+		if err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		if !res.Allowed {
+			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(res.RetryAfter.Seconds()))))
+			writeError(w, http.StatusTooManyRequests, "rate_limited", "too many buyers made from here; try again later", nil)
+			return
+		}
+	}
 	b, token, err := s.svc.NewBuyer(r.Context())
 	if err != nil {
 		s.fail(w, r, err)

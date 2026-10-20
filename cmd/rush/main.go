@@ -7,7 +7,12 @@
 // platform key at settle; RUSH_TICKET_SECRET, at least 32 bytes, signs
 // ticket codes and waiting room entries; RUSH_ADMIN_TOKEN, if set, lets
 // its bearer open and close sales of any size; RUSH_LOAD_TOKEN, with
-// -load, is rush-load's token.
+// -load, is rush-load's token, which also spares its buyers the limit on
+// making buyers.
+//
+// Making buyers is limited per client address (-buyer-limit). Behind a
+// proxy, -client-ip-header and -trusted-proxies name where it puts the
+// visitor's address and the networks it is believed from.
 package main
 
 import (
@@ -17,6 +22,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"strconv"
@@ -38,6 +44,7 @@ import (
 	"github.com/Easlkad/rush/ticket"
 	"github.com/Easlkad/rush/web"
 	"github.com/Easlkad/throttle"
+	"github.com/Easlkad/throttle/throttlehttp"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -80,6 +87,10 @@ func run() error {
 		recEvery    = flag.Duration("reconcile-every", def.ReconcileEvery, "how often open sales are reconciled; 0 only as they close")
 		recCool     = flag.Duration("reconcile-cooldown", 5*time.Second, "how long after a visitor's reconciliation the next may run")
 		site        = flag.String("site", os.Getenv("SITE_URL"), "the showcase site, linked from the panel")
+		buyerLimit  = flag.Int("buyer-limit", 20, "buyers a client may make over -buyer-window; 0 any number")
+		buyerWindow = flag.Duration("buyer-window", 10*time.Minute, "the window of -buyer-limit")
+		ipHeader    = flag.String("client-ip-header", "", "the header a trusted proxy puts the client address in, such as X-Real-IP")
+		trustedFlag = flag.String("trusted-proxies", "", "networks whose -client-ip-header is believed, comma separated CIDRs")
 	)
 	flag.Parse()
 	nodes, err := parseNodes("ledger", *ledgerFlag)
@@ -95,6 +106,17 @@ func run() error {
 	}
 	if *perBuyer < 1 || *perBuyer > inventory.MaxOrderSeats {
 		return fmt.Errorf("-per-buyer: 1 to %d", inventory.MaxOrderSeats)
+	}
+	var trusted []netip.Prefix
+	for _, s := range strings.FieldsFunc(*trustedFlag, func(r rune) bool { return r == ',' }) {
+		p, err := netip.ParsePrefix(strings.TrimSpace(s))
+		if err != nil {
+			return fmt.Errorf("-trusted-proxies: %w", err)
+		}
+		trusted = append(trusted, p)
+	}
+	if *ipHeader != "" && len(trusted) == 0 {
+		return errors.New("-client-ip-header: has no effect without -trusted-proxies")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -169,6 +191,13 @@ func run() error {
 	}
 	limit := throttle.TokenBucket{Capacity: 4 * *buyerRate, Rate: throttle.PerSecond(*buyerRate)}
 	opts := api.Options{AdminToken: os.Getenv("RUSH_ADMIN_TOKEN"), PerBuyer: &limit, Load: loader, ReconcileCooldown: *recCool}
+	if *buyerLimit > 0 {
+		// A full bucket at first, refilled one buyer at a time over the window.
+		rate := throttle.Rate{N: *buyerLimit, Per: *buyerWindow}
+		opts.BuyerLimit = throttle.NewMemory(throttle.TokenBucket{Capacity: *buyerLimit, Rate: rate})
+		opts.ClientKey = throttlehttp.ClientIP(*ipHeader, trusted...)
+		opts.LoadToken = os.Getenv("RUSH_LOAD_TOKEN")
+	}
 	if *adminFlag != "" {
 		admins, err := parseNodes("ledger-admin", *adminFlag)
 		if err != nil {

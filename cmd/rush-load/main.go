@@ -6,7 +6,8 @@
 //	GET  /runs/latest                            the latest run, so far
 //
 // Environment: RUSH_LOAD_TOKEN, required with -serve, is the bearer token
-// the runs are asked for with.
+// the runs are asked for with. The buyers send it too when they are made,
+// so that rush's limit on making buyers per client spares them.
 package main
 
 import (
@@ -53,7 +54,7 @@ func run() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	cfg := load.Config{URL: *url, Arrive: *arrive, Patience: *patience}
+	cfg := load.Config{URL: *url, Arrive: *arrive, Patience: *patience, Token: os.Getenv("RUSH_LOAD_TOKEN")}
 
 	if *serve == "" {
 		if *sale == "" {
