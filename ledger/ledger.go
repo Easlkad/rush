@@ -141,11 +141,14 @@ type Ledger interface {
 // holds a few sessions, each running one operation at a time.
 type Client struct {
 	sessions chan *cluster.Client
+	nodes    map[raft.ID]string
+	// status asks the nodes about themselves, apart from the sessions.
+	status *cluster.Client
 }
 
 // New returns a client with the given number of sessions.
 func New(nodes map[raft.ID]string, token string, sessions int) *Client {
-	c := &Client{sessions: make(chan *cluster.Client, sessions)}
+	c := &Client{sessions: make(chan *cluster.Client, sessions), nodes: nodes, status: cluster.NewClient(nodes, token)}
 	for range sessions {
 		c.sessions <- cluster.NewClient(nodes, token)
 	}
@@ -272,4 +275,25 @@ func (m *Memory) Sums() Sums {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.store.Sums()
+}
+
+// NodeStatus is what a node says about itself.
+type NodeStatus = cluster.Status
+
+// Nodes returns the status of every node that answers.
+func (c *Client) Nodes(ctx context.Context) map[raft.ID]NodeStatus {
+	out := map[raft.ID]NodeStatus{}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for id := range c.nodes {
+		wg.Go(func() {
+			if st, err := c.status.Status(ctx, id); err == nil {
+				mu.Lock()
+				out[id] = st
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	return out
 }

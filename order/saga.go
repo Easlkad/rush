@@ -62,27 +62,45 @@ type (
 	saleOpen      struct {
 		Sale string `json:"sale"`
 	}
-	sweepHolds struct{}
-	orderArgs  interface {
+	saleClose struct {
+		Sale string `json:"sale"`
+	}
+	salePurge struct {
+		Sale string `json:"sale"`
+	}
+	saleLoad struct {
+		Sale string `json:"sale"`
+	}
+	lateRefund     struct{ ref }
+	sweepHolds     struct{}
+	watchSales     struct{}
+	reconcileSales struct{}
+	orderArgs      interface {
 		conveyor.Args
 		order() string
 	}
 )
 
-func (payOpen) Kind() string       { return "rush.pay.open" }
-func (payCharge) Kind() string     { return "rush.pay.charge" }
-func (payAwait) Kind() string      { return "rush.pay.await" }
-func (paySell) Kind() string       { return "rush.pay.sell" }
-func (payIssue) Kind() string      { return "rush.pay.issue" }
-func (payAbort) Kind() string      { return "rush.pay.abort" }
-func (refundOpen) Kind() string    { return "rush.refund.open" }
-func (refundSettle) Kind() string  { return "rush.refund.settle" }
-func (refundReturn) Kind() string  { return "rush.refund.return" }
-func (refundFinish) Kind() string  { return "rush.refund.finish" }
-func (refundRestore) Kind() string { return "rush.refund.restore" }
-func (expireOrder) Kind() string   { return "rush.order.expire" }
-func (saleOpen) Kind() string      { return "rush.sale.open" }
-func (sweepHolds) Kind() string    { return "rush.holds.sweep" }
+func (payOpen) Kind() string        { return "rush.pay.open" }
+func (payCharge) Kind() string      { return "rush.pay.charge" }
+func (payAwait) Kind() string       { return "rush.pay.await" }
+func (paySell) Kind() string        { return "rush.pay.sell" }
+func (payIssue) Kind() string       { return "rush.pay.issue" }
+func (payAbort) Kind() string       { return "rush.pay.abort" }
+func (refundOpen) Kind() string     { return "rush.refund.open" }
+func (refundSettle) Kind() string   { return "rush.refund.settle" }
+func (refundReturn) Kind() string   { return "rush.refund.return" }
+func (refundFinish) Kind() string   { return "rush.refund.finish" }
+func (refundRestore) Kind() string  { return "rush.refund.restore" }
+func (expireOrder) Kind() string    { return "rush.order.expire" }
+func (saleOpen) Kind() string       { return "rush.sale.open" }
+func (sweepHolds) Kind() string     { return "rush.holds.sweep" }
+func (saleClose) Kind() string      { return "rush.sale.close" }
+func (salePurge) Kind() string      { return "rush.sale.purge" }
+func (saleLoad) Kind() string       { return "rush.sale.load" }
+func (lateRefund) Kind() string     { return "rush.order.refund_late" }
+func (watchSales) Kind() string     { return "rush.sales.watch" }
+func (reconcileSales) Kind() string { return "rush.sales.reconcile" }
 
 func (s *Service) startPayment(ctx context.Context, tx pgx.Tx, o Order) error {
 	r, opt := ref{o.ID}, s.options()
@@ -135,13 +153,46 @@ func (s *Service) Register(workers *conveyor.Workers) error {
 			_, err := s.inv.Expire(ctx, s.now())
 			return err
 		}),
+		register(s, workers, s.refundLateAgain, lateRefund{}),
+		conveyor.Register(workers, func(ctx context.Context, j *conveyor.TypedJob[saleClose]) error {
+			return s.closeSale(ctx, j.Args.Sale)
+		}),
+		conveyor.Register(workers, func(ctx context.Context, j *conveyor.TypedJob[salePurge]) error {
+			return s.purgeSale(ctx, j.Args.Sale)
+		}),
+		conveyor.Register(workers, func(ctx context.Context, j *conveyor.TypedJob[saleLoad]) error {
+			return s.startLoad(ctx, j.Args.Sale)
+		}),
+		conveyor.Register(workers, func(ctx context.Context, j *conveyor.TypedJob[watchSales]) error {
+			return s.watch(ctx)
+		}),
+		conveyor.Register(workers, func(ctx context.Context, j *conveyor.TypedJob[reconcileSales]) error {
+			return s.reconcileOpen(ctx)
+		}),
 	)
 }
 
 // Schedule makes the periodic jobs.
 func (s *Service) Schedule(ctx context.Context) error {
-	return s.conveyor.UpsertPeriodic(ctx, conveyor.PeriodicJob{Name: "rush sweep holds", Spec: SweepEvery,
-		Args: sweepHolds{}, Options: conveyor.EnqueueOptions{Queue: Queue, MaxAttempts: 3}})
+	once := conveyor.EnqueueOptions{Queue: Queue, MaxAttempts: 1}
+	every := func(name string, d time.Duration, args conveyor.Args) error {
+		if d <= 0 {
+			return s.conveyor.RemovePeriodic(ctx, name)
+		}
+		return s.conveyor.UpsertPeriodic(ctx, conveyor.PeriodicJob{Name: name, Spec: "@every " + d.String(), Args: args, Options: once})
+	}
+	return errors.Join(
+		s.conveyor.UpsertPeriodic(ctx, conveyor.PeriodicJob{Name: "rush sweep holds", Spec: SweepEvery,
+			Args: sweepHolds{}, Options: conveyor.EnqueueOptions{Queue: Queue, MaxAttempts: 3}}),
+		every("rush watch sales", s.WatchEvery, watchSales{}),
+		every("rush reconcile", s.ReconcileEvery, reconcileSales{}),
+	)
+}
+
+// jobOptions are the options of a job that is not an order's, tried up to
+// attempts times and made once for key.
+func (s *Service) jobOptions(attempts int, key string) conveyor.EnqueueOptions {
+	return conveyor.EnqueueOptions{Queue: Queue, MaxAttempts: attempts, UniqueKey: key}
 }
 
 // register runs fn on the job's order, with the crash points around it.
@@ -234,14 +285,14 @@ func outcome(p settleclient.Payment) bool {
 
 // await waits for the payment's outcome.
 func (s *Service) await(ctx context.Context, o Order) error {
-	p, err := s.waitPayment(ctx, o, outcome)
+	p, via, err := s.waitPayment(ctx, o, outcome)
 	if err != nil {
 		return err
 	}
 	if p.Status == settleclient.Failed {
 		return conveyor.Permanent(fmt.Errorf("payment %s failed: %s", p.ID, deref(p.FailureCode)))
 	}
-	return s.noteNow(ctx, o.ID, Paying, "payment "+p.ID+" succeeded")
+	return s.noteNow(ctx, o.ID, Paying, "payment "+p.ID+" succeeded, learned "+via)
 }
 
 // sell sells the held seats; a hold released by the expiry first is lost.
@@ -294,7 +345,7 @@ func (s *Service) abort(ctx context.Context, o Order) error {
 	}
 	reason := o.Reason
 	if o.PaymentID != "" {
-		p, err := s.waitPayment(ctx, o, outcome)
+		p, _, err := s.waitPayment(ctx, o, outcome)
 		if err != nil {
 			return err
 		}
@@ -317,6 +368,15 @@ func (s *Service) abort(ctx context.Context, o Order) error {
 		_, _, err := transition(ctx, tx, o.ID, []string{Paying}, Failed, reason)
 		return err
 	})
+}
+
+// refundLateAgain refunds a payment reconciliation found kept by an order
+// that did not buy its seats.
+func (s *Service) refundLateAgain(ctx context.Context, o Order) error {
+	if o.Status != Refunding || o.Reason != ReasonLatePayment {
+		return nil
+	}
+	return s.refundLate(ctx, o)
 }
 
 func (s *Service) refundLate(ctx context.Context, o Order) error {
@@ -350,7 +410,7 @@ func (s *Service) refundPayment(ctx context.Context, o Order) error {
 	case err != nil:
 		return err
 	}
-	p, err := s.waitPayment(ctx, o, refundOutcome)
+	p, _, err := s.waitPayment(ctx, o, refundOutcome)
 	if err != nil {
 		return err
 	}
@@ -429,11 +489,12 @@ var errStillProcessing = errors.New("the payment has no outcome yet")
 
 // waitPayment waits, up to AwaitFor, until the order's payment is as done
 // wants it. settle's events are looked at as they come, and settle itself
-// is asked every PollEvery: an event may be late or lost.
-func (s *Service) waitPayment(ctx context.Context, o Order, done func(settleclient.Payment) bool) (settleclient.Payment, error) {
+// is asked every PollEvery: an event may be late or lost. It tells which
+// way it learned: "by webhook" or "by asking settle".
+func (s *Service) waitPayment(ctx context.Context, o Order, done func(settleclient.Payment) bool) (settleclient.Payment, string, error) {
 	session, err := s.session(ctx, o)
 	if err != nil {
-		return settleclient.Payment{}, err
+		return settleclient.Payment{}, "", err
 	}
 	give := time.NewTimer(s.AwaitFor)
 	defer give.Stop()
@@ -442,7 +503,7 @@ func (s *Service) waitPayment(ctx context.Context, o Order, done func(settleclie
 		wake := s.waiters.wait(o.PaymentID)
 		p, ok, err := s.eventPayment(ctx, o.PaymentID, done)
 		if err != nil || ok {
-			return p, err
+			return p, "by webhook", err
 		}
 		if now := time.Now(); !now.Before(poll) {
 			poll = now.Add(s.PollEvery)
@@ -450,17 +511,17 @@ func (s *Service) waitPayment(ctx context.Context, o Order, done func(settleclie
 			p, err := s.settle.Payment(pctx, session, o.PaymentID)
 			cancel()
 			if err == nil && done(p) {
-				return p, nil
+				return p, "by asking settle", nil
 			}
 		}
 		t := time.NewTimer(time.Until(poll))
 		select {
 		case <-ctx.Done():
 			t.Stop()
-			return settleclient.Payment{}, ctx.Err()
+			return settleclient.Payment{}, "", ctx.Err()
 		case <-give.C:
 			t.Stop()
-			return settleclient.Payment{}, fmt.Errorf("%w: %s", errStillProcessing, o.PaymentID)
+			return settleclient.Payment{}, "", fmt.Errorf("%w: %s", errStillProcessing, o.PaymentID)
 		case <-wake:
 		case <-t.C:
 		}

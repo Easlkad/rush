@@ -186,6 +186,17 @@ func (s *Stack) Check(saleID string) Summary {
 	if failedFlows+discarded > 0 {
 		s.t.Errorf("%d workflows failed to compensate, %d jobs discarded", failedFlows, discarded)
 	}
+
+	// Reconciliation finds what these checks find, and nothing else.
+	rep, err := s.Svc.Reconcile(ctx, saleID, false)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	if !rep.Clean || rep.UnderWay != 0 || rep.Sold != tally.Sold || rep.Held != 0 || rep.Confirmed != len(owner) ||
+		rep.Tickets != len(tickets) || rep.Payments != len(payments) || rep.Kept != summary[order.Confirmed] || rep.ConfirmedOrders != summary[order.Confirmed] ||
+		rep.Oversold+rep.DoubleCharged+rep.LeakedHolds != 0 {
+		s.t.Errorf("reconciliation: %+v", rep)
+	}
 	return summary
 }
 
@@ -198,7 +209,7 @@ func (s *Stack) PayTimes(sale string) string {
 		SELECT o.id,
 			min(e.at) FILTER (WHERE e.status = 'paying') AS paying,
 			min(e.at) FILTER (WHERE e.detail LIKE 'payment % made, %') AS made,
-			min(e.at) FILTER (WHERE e.detail LIKE 'payment % succeeded' OR e.status IN ('failed', 'refunding')) AS known,
+			min(e.at) FILTER (WHERE e.detail LIKE 'payment % succeeded%' OR e.status IN ('failed', 'refunding')) AS known,
 			max(e.at) FILTER (WHERE e.status IN ('confirmed', 'failed', 'refunded')) AS ended
 		FROM orders o JOIN order_events e ON e.order_id = o.id WHERE o.sale_id = $1 AND o.scenario IS NOT NULL GROUP BY o.id)
 		SELECT what, count(d), coalesce(percentile_cont(0.5) WITHIN GROUP (ORDER BY d), 0),

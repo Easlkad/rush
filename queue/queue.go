@@ -257,8 +257,10 @@ func (r *Room) advance(ctx context.Context, sale string) error {
 			return err
 		}
 		// The time under the lock, not now(): this transaction may have
-		// begun before one that took the lock first.
-		_, err = tx.Exec(ctx, `UPDATE queue_entries SET admitted_at = clock_timestamp()
+		// begun before one that took the lock first. One time for the
+		// batch: clock_timestamp() per row would go by the rows' order on
+		// disk, not their numbers'.
+		_, err = tx.Exec(ctx, `UPDATE queue_entries SET admitted_at = t.at FROM (SELECT clock_timestamp() AS at) t
 			WHERE sale_id = $1 AND number > $2 AND number <= $3`, sale, admitted, admitted+k)
 		return err
 	})

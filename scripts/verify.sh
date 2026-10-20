@@ -18,6 +18,6 @@ docker run --rm --network host \
   -v rush_go_build:/root/.cache/go-build \
   -w /src/rush \
   -e "DATABASE_URL=postgres://rush:rush@127.0.0.1:${RUSH_POSTGRES_PORT:-55436}/rush?sslmode=disable" \
-  -e CGO_ENABLED=1 -e GOFLAGS=-buildvcs=false -e "COUNT=${COUNT:-1}" \
+  -e CGO_ENABLED=1 -e GOFLAGS=-buildvcs=false -e "COUNT=${COUNT:-1}" -e "PKGS=${PKGS:-./...}" \
   golang:1.27.2 \
-  bash -c 'go version && f=$(gofmt -l .) && { [ -z "$f" ] || { echo "gofmt: $f"; exit 1; }; } && go vet ./... && go test -race -count=${COUNT:-1} ./...'
+  bash -c 'go version && f=$(gofmt -l .) && { [ -z "$f" ] || { echo "gofmt: $f"; exit 1; }; } && go vet ./... && go test -race -count=${COUNT:-1} $PKGS'

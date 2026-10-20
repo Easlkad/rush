@@ -58,6 +58,32 @@ type Config struct {
 	// Gate, if set, lets buyers in: a new order is made only with an entry
 	// it accepts.
 	Gate Gate
+
+	// SaleFor is how long a sale stays open at most; zero keeps it open
+	// until it is closed.
+	SaleFor time.Duration
+	// IdleFor, if set, closes an open sale with no order under way once it
+	// is sold out, or once no buyer has come or ordered for this long.
+	IdleFor time.Duration
+	// Cooldown is how long after a sale closes a visitor may start one.
+	Cooldown time.Duration
+	// KeepFor is how long a closed sale's orders, tickets and waiting room
+	// are kept.
+	KeepFor time.Duration
+	// Venue is the sale a visitor starts: its rows, seats a row and price.
+	Venue NewSale
+	// Loader, if set, sends LoadBuyers virtual buyers at each sale a
+	// visitor starts.
+	Loader     Loader
+	LoadBuyers int
+	// SettledFor is how long after an order last changed reconciliation
+	// judges it, so as not to catch a saga in the middle of a step.
+	SettledFor time.Duration
+	// ReconcileEvery, if set, is how often open sales are reconciled.
+	ReconcileEvery time.Duration
+	// WatchEvery is how often open sales are looked at, to close those that
+	// are over.
+	WatchEvery time.Duration
 	// Crash, if set, is called before and after every job, at
 	// "<kind>:before" and "<kind>:after", and between settle making a
 	// payment and rush recording it, at "rush.pay.charge:paid": an error
@@ -75,7 +101,10 @@ type Gate interface {
 
 var DefaultConfig = Config{Reservation: 2 * time.Minute, PerBuyer: 4, BuyerTTL: time.Hour,
 	LedgerTimeout: 10 * time.Second, SettleTimeout: 20 * time.Second, AwaitFor: 20 * time.Second,
-	PollEvery: 2 * time.Second, MaxAttempts: 200, SeatsFor: 250 * time.Millisecond}
+	PollEvery: 2 * time.Second, MaxAttempts: 200, SeatsFor: 250 * time.Millisecond,
+	SaleFor: 10 * time.Minute, IdleFor: 90 * time.Second, Cooldown: time.Minute, KeepFor: time.Hour,
+	Venue: NewSale{Rows: 20, PerRow: 20, Price: 4500}, LoadBuyers: 2000, SettledFor: 10 * time.Second,
+	ReconcileEvery: time.Minute, WatchEvery: 5 * time.Second}
 
 var (
 	ErrNotFound     = errors.New("no such thing")
@@ -168,31 +197,51 @@ type NewSale struct {
 
 // OpenSale opens a sale: its seats in the inventory, its session in
 // settle. If that does not finish now, a job finishes it: the sale is
-// opening until then.
+// opening until then. It stays open for SaleFor, if set.
 func (s *Service) OpenSale(ctx context.Context, ns NewSale) (Sale, error) {
-	switch {
-	case ns.Title == "" || len(ns.Title) > 80 || ns.Venue == "" || len(ns.Venue) > 80:
-		return Sale{}, invalid("a sale needs a title and a venue of up to 80 characters")
-	case ns.Rows < 1 || ns.PerRow < 1 || ns.Rows > 26 || ns.PerRow > 99 || ns.Rows*ns.PerRow > inventory.MaxSeats:
-		return Sale{}, invalid("a sale has 1 to 26 rows of 1 to 99 seats, at most %d in all", inventory.MaxSeats)
-	case ns.Price < 1 || ns.Price > 1_000_000:
-		return Sale{}, invalid("a seat costs 1 to 1000000 cents")
+	if err := ns.validate(); err != nil {
+		return Sale{}, err
 	}
 	id := newID("s", 10)
-	err := s.tx(ctx, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `INSERT INTO sales (id, title, venue, seats, price) VALUES ($1, $2, $3, $4, $5)`,
-			id, ns.Title, ns.Venue, inventory.Grid(ns.Rows, ns.PerRow), ns.Price); err != nil {
-			return err
-		}
-		o := s.options()
-		o.UniqueKey = "open " + id
-		_, err := s.conveyor.EnqueueTx(ctx, tx, saleOpen{Sale: id}, o)
-		return err
-	})
+	err := s.tx(ctx, func(tx pgx.Tx) error { return s.insertSale(ctx, tx, id, ns, false) })
 	if err != nil {
 		return Sale{}, err
 	}
-	if err = s.finishOpen(ctx, id); err != nil {
+	return s.finishOpening(ctx, id)
+}
+
+func (ns NewSale) validate() error {
+	switch {
+	case ns.Title == "" || len(ns.Title) > 80 || ns.Venue == "" || len(ns.Venue) > 80:
+		return invalid("a sale needs a title and a venue of up to 80 characters")
+	case ns.Rows < 1 || ns.PerRow < 1 || ns.Rows > 26 || ns.PerRow > 99 || ns.Rows*ns.PerRow > inventory.MaxSeats:
+		return invalid("a sale has 1 to 26 rows of 1 to 99 seats, at most %d in all", inventory.MaxSeats)
+	case ns.Price < 1 || ns.Price > 1_000_000:
+		return invalid("a seat costs 1 to 1000000 cents")
+	}
+	return nil
+}
+
+// insertSale records a sale opening, with the job that opens it if this
+// call does not.
+func (s *Service) insertSale(ctx context.Context, tx pgx.Tx, id string, ns NewSale, visitor bool) error {
+	var ends *time.Time
+	if s.SaleFor > 0 {
+		t := s.now().Add(s.SaleFor)
+		ends = &t
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO sales (id, title, venue, seats, price, ends_at, started_by_visitor)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)`, id, ns.Title, ns.Venue, inventory.Grid(ns.Rows, ns.PerRow), ns.Price, ends, visitor); err != nil {
+		return err
+	}
+	o := s.options()
+	o.UniqueKey = "open " + id
+	_, err := s.conveyor.EnqueueTx(ctx, tx, saleOpen{Sale: id}, o)
+	return err
+}
+
+func (s *Service) finishOpening(ctx context.Context, id string) (Sale, error) {
+	if err := s.finishOpen(ctx, id); err != nil {
 		s.logger.Warn("opening a sale, a job will finish it", "sale", id, "err", err)
 	}
 	return loadSale(ctx, s.pool, id)
@@ -200,7 +249,7 @@ func (s *Service) OpenSale(ctx context.Context, ns NewSale) (Sale, error) {
 
 func (s *Service) finishOpen(ctx context.Context, id string) error {
 	sale, err := loadSale(ctx, s.pool, id)
-	if err != nil || sale.Status != "opening" {
+	if err != nil || sale.Status != SaleOpening {
 		return err
 	}
 	lctx, cancel := context.WithTimeout(ctx, s.LedgerTimeout)
@@ -394,7 +443,7 @@ func (s *Service) CreateOrder(ctx context.Context, b Buyer, key string, no NewOr
 		if err != nil {
 			return err
 		}
-		if sale.Status != "open" {
+		if sale.Status != SaleOpen {
 			return ErrSaleNotOpen
 		}
 		for _, seat := range seats {
@@ -612,6 +661,12 @@ func (s *Service) Refund(ctx context.Context, b Buyer, id string) (o Order, err 
 			return nil
 		case o.Status != Confirmed:
 			return &StateError{Action: "refund", Status: o.Status}
+		}
+		// A closing sale's seats are not put back on sale.
+		if sale, err := loadSale(ctx, tx, o.Sale); err != nil {
+			return err
+		} else if sale.Status != SaleOpen {
+			return ErrSaleNotOpen
 		}
 		var used int
 		if err = tx.QueryRow(ctx, `SELECT count(*) FROM (SELECT used_at FROM tickets WHERE order_id = $1 FOR UPDATE) t

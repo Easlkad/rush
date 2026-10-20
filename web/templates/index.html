@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rush · sandbox ticket rush</title>
+<meta name="description" content="A sandbox flash sale: hundreds of seats, thousands of virtual buyers, a waiting room, a Raft ledger and a payment API of my own. Made-up events, play money.">
+<link rel="icon" href="{{asset "favicon.svg"}}">
+<link rel="stylesheet" href="{{asset "rush.css"}}">
+<script src="{{asset "rush.js"}}" defer></script>
+</head>
+<body data-per-buyer="{{.PerBuyer}}" data-faults="{{.Faults}}" data-webhooks="{{.Webhooks}}">
+<div class="notice" role="note">{{.Notice}}</div>
+<header class="wrap top">
+  <a class="brand" href="/">rush<span>/sandbox</span></a>
+  <nav>
+    <a href="#seats">seats</a><a href="#you">buy</a><a href="#orders">orders</a><a href="#faults">break it</a><a href="#result">result</a><a href="#door">door</a>
+    {{with .SiteURL}}<a href="{{.}}/projects/rush">about</a>{{end}}
+  </nav>
+</header>
+
+<main class="wrap">
+<section class="intro">
+  <h1>A ticket rush you can try to break</h1>
+  <p>{{.Seats}} seats at {{money .Price}} credits go on sale at once, and {{.Buyers}} virtual buyers come for them in the same few seconds. You queue with them, pick seats and pay. A seat is held in a Raft ledger, paid for through settle (a payment API of mine), and sold once: never twice, and never kept by a payment that failed.</p>
+  <p>Then break things: kill the ledger's leader in the middle of the sale, time the bank out, walk away from a hold, send the same checkout twice, cut settle's webhooks off. The result at the bottom checks the books.</p>
+  <noscript><p class="bad">The panel needs JavaScript. The API works without it: <code>POST /v1/buyers</code>, then <code>/v1/sales/current</code>.</p></noscript>
+</section>
+
+<section class="salebar card" aria-label="The sale" aria-live="polite">
+  <div class="salebar-main">
+    <span id="sale-status" class="status" data-s="none">no sale</span>
+    <div><b id="sale-title">No sale yet</b><span id="sale-venue" class="muted"></span></div>
+  </div>
+  <div id="sale-when" class="muted small"></div>
+  <div class="row"><button type="button" class="primary" id="start">Start a sale</button><span id="start-hint" class="muted small"></span></div>
+</section>
+<p id="flash" class="flash" hidden></p>
+
+<div class="cols">
+<section id="seats" class="panel">
+  <h2>1 · Seats</h2>
+  <p class="muted small">Each seat is an account in the ledger. Holding it is a pending transfer, selling it posts the transfer, letting it go voids it. The ledger refuses a second hold on a seat: that, not a check in the code, is why no seat sells twice.</p>
+  <div class="counts" id="counts">
+    <div class="count"><span class="label">free</span><b id="c-free">–</b></div>
+    <div class="count" data-k="held"><span class="label">held</span><b id="c-held">–</b></div>
+    <div class="count" data-k="sold"><span class="label">sold</span><b id="c-sold">–</b></div>
+    <div class="count sum" id="c-sum"><span class="label">free + held + sold</span><b id="c-cap">–</b></div>
+  </div>
+  <div class="stage muted small" aria-hidden="true">stage</div>
+  <div id="map" class="map" role="grid" aria-label="Seat map"></div>
+  <p class="legend small"><span class="seat-key" data-s="free"></span>free <span class="seat-key" data-s="held"></span>held <span class="seat-key" data-s="sold"></span>sold <span class="seat-key" data-s="mine"></span>yours <span class="seat-key" data-s="picked"></span>picked</p>
+  <h3>Virtual buyers <span id="bots-state" class="muted small"></span></h3>
+  <dl class="kv bots" id="bots"><dt>waiting</dt><dd class="muted">for a sale</dd></dl>
+</section>
+
+<section id="you" class="panel">
+  <h2>2 · Buy</h2>
+  <p class="muted small">Everyone queues the same way, bots and you: a number when you join, {{.Buyers}} people in a few seconds, a fixed number let in each second. Let in, you have a few minutes to hold up to {{.PerBuyer}} seats; a hold lasts {{minutes .Reservation}} minutes unpaid. A sale lasts {{minutes .SaleFor}} minutes at most.</p>
+  <div id="line" class="card line">
+    <button type="button" id="join" class="primary">Join the waiting room</button>
+    <p id="line-text" class="muted small">Start a sale, or join the one under way.</p>
+    <div class="meter" hidden id="line-meter"><span id="line-bar"></span></div>
+  </div>
+  <div id="pick" hidden>
+    <h3>Pick seats <span class="muted small">click free seats on the map, up to {{.PerBuyer}}</span></h3>
+    <p id="picked" class="mono">none</p>
+    <label class="check"><input type="checkbox" id="twice"> send the same checkout twice at once</label>
+    <div class="row"><button type="button" id="hold" class="primary" disabled>Hold seats</button><button type="button" id="clear" class="link">clear</button></div>
+  </div>
+  <div id="held" class="card" hidden>
+    <div class="row between"><b>Your hold <code id="held-id"></code></b><span id="held-left" class="mono"></span></div>
+    <p class="small"><span id="held-seats"></span> · <span id="held-amount"></span></p>
+    <div class="chips" id="scenarios" aria-label="Bank scenario">
+      <span class="muted small">the bank:</span>
+      <button type="button" class="chip" data-scenario="ok" aria-pressed="true">ok</button>
+      <button type="button" class="chip" data-scenario="bank_slow">bank_slow</button>
+      <button type="button" class="chip" data-scenario="bank_timeout">bank_timeout</button>
+      <button type="button" class="chip" data-scenario="declined">declined</button>
+      <button type="button" class="chip" data-scenario="insufficient_funds">insufficient_funds</button>
+    </div>
+    <div class="row"><button type="button" id="pay" class="primary">Pay</button><button type="button" id="cancel">Let them go</button><span class="muted small">or walk away: the hold ends by itself</span></div>
+  </div>
+  <h3>Requests <span class="muted small">what this page sent, newest first</span></h3>
+  <ol id="log" class="log"></ol>
+</section>
+</div>
+
+<section id="orders" class="panel">
+  <h2>3 · Your orders</h2>
+  <p class="muted small">Paying starts a saga: charge in settle → learn the outcome (settle's signed webhook, or asking settle) → sell the seats → issue the tickets. If a step cannot finish, the earlier ones are undone: the hold is released and a payment taken too late is refunded.</p>
+  <div class="scroll"><table class="list" id="order-list">
+    <thead><tr><th>order</th><th>seats</th><th>amount</th><th>bank</th><th>status</th></tr></thead><tbody></tbody>
+  </table></div>
+  <p id="orders-none" class="muted">No orders yet.</p>
+  <div id="order" class="detail" hidden>
+    <h3><code id="od-id"></code> <span id="od-status" class="status"></span></h3>
+    <p id="od-why" class="muted small"></p>
+    <div class="row" id="od-actions"></div>
+    <div class="cols tight">
+      <div><h3>In rush</h3><ol id="od-timeline" class="timeline"></ol></div>
+      <div><h3>In settle <code id="od-payment" class="muted"></code></h3><ol id="od-settle" class="timeline"></ol><p id="od-settle-none" class="muted small">No payment yet.</p></div>
+    </div>
+    <div id="od-tickets"></div>
+  </div>
+</section>
+
+<div class="cols">
+<section id="faults" class="panel">
+  <h2>4 · Break it</h2>
+  <p class="muted small">The faults are shared by everyone at the sale, and each cools down after use.</p>
+  <div class="faults">
+    <div class="fault card"><h3>Kill the ledger's leader</h3><p class="small">The node leading the three-node ledger is killed mid-sale; its supervisor brings it back. The other two elect a new leader in about a second, and every hold, sale and release goes on. settle's payments share this ledger, and feel it too.</p><button type="button" data-fault="leader"{{if not .Faults}} disabled{{end}}>Kill the leader</button><p class="muted small" id="leader-hint"></p></div>
+    <div class="fault card"><h3>Cut settle's webhooks off</h3><p class="small">For {{seconds .BreakFor}} seconds rush's receiver answers 503. Sagas waiting for a payment's outcome ask settle instead, and settle sends the webhooks again later: each is handled once.</p><button type="button" data-fault="hooks"{{if not .Webhooks}} disabled{{end}}>Break the receiver</button><p class="muted small" id="hooks-hint"></p></div>
+    <div class="fault card"><h3>The bank times out</h3><p class="small">Pay with <code>bank_timeout</code>: the bank takes the money and never answers. settle asks it what happened, and the order goes on from there.</p><button type="button" data-fault="timeout">Pick bank_timeout</button></div>
+    <div class="fault card"><h3>Walk away from a hold</h3><p class="small">Hold seats and never pay. At the deadline a job releases them and they are back on the map. A payment that lands after that is refunded.</p><button type="button" data-fault="walk">How</button></div>
+    <div class="fault card"><h3>Same checkout, twice at once</h3><p class="small">Two identical requests with one Idempotency-Key, sent together: one order, the same answer to both.</p><button type="button" data-fault="twice">Tick “send twice”</button></div>
+  </div>
+  <div id="fault-result" class="flash" hidden></div>
+  <h3>Ledger nodes <span id="lead" class="muted small"></span></h3>
+  <div class="nodes" id="nodes"><p class="muted small">…</p></div>
+  <h3>settle → rush webhooks <span id="wh-total" class="muted small"></span> <span id="wh-receiver" class="status" data-s="ok">receiver ok</span></h3>
+  <ol id="webhooks" class="deliveries"></ol>
+  <p id="wh-none" class="muted small">None yet: they come as payments end.</p>
+</section>
+
+<section id="result" class="panel">
+  <h2>5 · Result</h2>
+  <p class="muted small">Reconciliation reads the three records, the orders in Postgres, the seats in the ledger and the payments in settle, and checks they agree. What is safe to fix (a leaked hold, a missing ticket, a payment kept by an order that lost its seats) it fixes; the rest it reports. It runs every minute, when you ask, and once more as the sale closes.</p>
+  <ul class="verdict" id="verdict"><li>No sale reconciled yet.</li></ul>
+  <div class="row"><button type="button" class="primary" id="reconcile" disabled>Reconcile now</button><span id="rec-hint" class="muted small"></span></div>
+  <div id="report" class="report"></div>
+
+  <h2 id="door" class="door-title">6 · At the door</h2>
+  <p class="muted small">A ticket is a code signed by rush. The door lets it in once.</p>
+  <form id="admit" class="row" autocomplete="off">
+    <input id="code" aria-label="Ticket code" placeholder="ticket code" spellcheck="false">
+    <button type="submit" class="primary">Let in</button>
+  </form>
+  <p id="door-result" class="flash" hidden></p>
+</section>
+</div>
+</main>
+
+<footer class="wrap foot">
+  <p>{{.Notice}} The events, artists and venues are made up. Payments are settle's sandbox: no card is asked for, no money moves. Times are your browser's.</p>
+  <p>The API this page uses: <code>POST /v1/buyers</code>, <code>/v1/sales</code>, <code>/v1/sales/current</code>, <code>/v1/sales/{id}/queue</code>, <code>/v1/orders</code> (with <code>Idempotency-Key</code> and <code>Rush-Entry</code>), <code>…/pay</code>, <code>…/cancel</code>, <code>…/refund</code>, <code>/v1/tickets/admit</code>, <code>/v1/sales/{id}/reconciliation</code>, <code>/v1/faults/…</code>.</p>
+  {{with .SiteURL}}<p>Part of <a href="{{.}}">{{.}}</a>, a live showcase of my projects.</p>{{end}}
+</footer>
+</body>
+</html>

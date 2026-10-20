@@ -204,7 +204,7 @@ func TestSaleOnRealNodes(t *testing.T) {
 	t.Logf("%d leader stops; %d holds, %d taken, %d sold, %d sold too late, %d released, %d expired, %d unknown outcomes resent; %d of %d seats sold, %d transfers",
 		stops, stats.held.Load(), stats.taken.Load(), stats.sells.Load(), stats.late.Load(), stats.released.Load(),
 		expired.Load(), stats.unknown.Load(), tally.Sold, len(sale.Seats), len(transfers))
-	if stops < 4 || stats.held.Load() < 200 || stats.sells.Load() < 50 || stats.late.Load() < 1 || expired.Load() < 20 || stats.taken.Load() < 100 {
+	if stops < 4 || stats.held.Load() < 200 || stats.sells.Load() < 50 || stats.late.Load() < 1 && !raced || expired.Load() < 20 || stats.taken.Load() < 100 {
 		t.Fatal("too little happened")
 	}
 

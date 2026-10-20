@@ -175,6 +175,23 @@ type Event struct {
 	At     time.Time `json:"at"`
 }
 
+// Sale statuses: opening until its seats and its session are made; open;
+// closing, taking no new orders while those under way end; closed.
+const (
+	SaleOpening = "opening"
+	SaleOpen    = "open"
+	SaleClosing = "closing"
+	SaleClosed  = "closed"
+)
+
+// Why a sale closed.
+const (
+	ClosedSoldOut = "sold_out"
+	ClosedIdle    = "idle"
+	ClosedTime    = "time_up"
+	ClosedByAdmin = "closed"
+)
+
 // Sale is a sale of a venue's seats, at one price.
 type Sale struct {
 	ID            string    `json:"id"`
@@ -185,19 +202,32 @@ type Sale struct {
 	Status        string    `json:"status"`
 	SettleSession string    `json:"settle_session,omitempty"`
 	CreatedAt     time.Time `json:"created_at"`
+	// EndsAt is when an open sale closes at the latest, if ever.
+	EndsAt      *time.Time `json:"ends_at,omitempty"`
+	ClosingAt   *time.Time `json:"closing_at,omitempty"`
+	ClosedAt    *time.Time `json:"closed_at,omitempty"`
+	CloseReason string     `json:"close_reason,omitempty"`
+	// Summary is the reconciliation made as the sale closed.
+	Summary *Report `json:"summary,omitempty"`
 
 	secret string
 }
 
-func loadSale(ctx context.Context, q db, id string) (Sale, error) {
+const saleColumns = `id, title, venue, seats, price, status, coalesce(settle_session, ''), coalesce(webhook_secret, ''),
+	created_at, ends_at, closing_at, closed_at, close_reason, summary`
+
+func scanSale(row pgx.Row) (Sale, error) {
 	var s Sale
-	err := q.QueryRow(ctx, `SELECT id, title, venue, seats, price, status, coalesce(settle_session, ''),
-		coalesce(webhook_secret, ''), created_at FROM sales WHERE id = $1`, id).
-		Scan(&s.ID, &s.Title, &s.Venue, &s.Seats, &s.Price, &s.Status, &s.SettleSession, &s.secret, &s.CreatedAt)
+	err := row.Scan(&s.ID, &s.Title, &s.Venue, &s.Seats, &s.Price, &s.Status, &s.SettleSession, &s.secret,
+		&s.CreatedAt, &s.EndsAt, &s.ClosingAt, &s.ClosedAt, &s.CloseReason, &s.Summary)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Sale{}, ErrNotFound
 	}
 	return s, err
+}
+
+func loadSale(ctx context.Context, q db, id string) (Sale, error) {
+	return scanSale(q.QueryRow(ctx, `SELECT `+saleColumns+` FROM sales WHERE id = $1`, id))
 }
 
 // Ticket is a seat an order bought. Code is what gets the holder in.

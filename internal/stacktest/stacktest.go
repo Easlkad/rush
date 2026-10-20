@@ -20,6 +20,7 @@ import (
 	"conveyor"
 
 	"github.com/Easlkad/rush/api"
+	"github.com/Easlkad/rush/fault"
 	"github.com/Easlkad/rush/internal/ledgertest"
 	"github.com/Easlkad/rush/internal/settletest"
 	"github.com/Easlkad/rush/internal/testdb"
@@ -53,6 +54,9 @@ type Stack struct {
 	Svc          *order.Service
 	Room         *queue.Room
 	SettleClient *settleclient.Client
+	// Faults kills the ledger's leader through stand-in supervisors, which
+	// start it again after a second.
+	Faults *fault.Ledger
 	// URL is rush's API.
 	URL string
 	// DropHook, if set, is asked about every webhook delivery: true
@@ -99,7 +103,9 @@ func StartWith(t testing.TB, cfg order.Config, qcfg queue.Config, o api.Options)
 	s.URL = srv.URL
 
 	s.Ledger = ledgertest.Start(t, 3)
-	s.Settle = settletest.Start(t, settletest.Options{Ledger: s.Ledger.Nodes, Token: ledgertest.Token, Receiver: srv.URL + api.HooksPath})
+	// settle removes an ended session a minute after: tests run many sales.
+	s.Settle = settletest.Start(t, settletest.Options{Ledger: s.Ledger.Nodes, Token: ledgertest.Token, Receiver: srv.URL + api.HooksPath,
+		Flags: []string{"-platform-sessions", "20"}})
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	var err error
@@ -138,6 +144,11 @@ func StartWith(t testing.TB, cfg order.Config, qcfg queue.Config, o api.Options)
 	}
 	if err = s.Svc.Schedule(ctx); err != nil {
 		t.Fatal(err)
+	}
+	lc := ledger.New(s.Ledger.Nodes, ledgertest.Token, 2)
+	s.Faults = fault.New(lc, s.Ledger.Supervisors(time.Second), ledgertest.Token, 2*time.Second)
+	if o.Faults == nil {
+		o.Faults = s.Faults
 	}
 	s.mu.Lock()
 	o.AdminToken = AdminToken

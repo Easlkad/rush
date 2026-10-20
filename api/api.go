@@ -14,9 +14,12 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/Easlkad/rush/fault"
 	"github.com/Easlkad/rush/inventory"
+	"github.com/Easlkad/rush/load"
 	"github.com/Easlkad/rush/order"
 	"github.com/Easlkad/rush/queue"
 	"github.com/Easlkad/throttle"
@@ -35,6 +38,16 @@ type Options struct {
 	// PerBuyer, if set, limits each buyer's requests; it is kept in the
 	// process.
 	PerBuyer *throttle.TokenBucket
+	// Faults, if set, lets buyers kill the ledger's leader.
+	Faults *fault.Ledger
+	// Webhooks, if set, lets buyers break the receiver of settle's webhooks
+	// for a while.
+	Webhooks *fault.Webhooks
+	// Load, if set, tells how the virtual buyers are doing.
+	Load *load.Client
+	// ReconcileCooldown is how long after one reconciliation a buyer may
+	// ask for the next.
+	ReconcileCooldown time.Duration
 }
 
 type server struct {
@@ -43,6 +56,9 @@ type server struct {
 	room    *queue.Room
 	limiter throttle.Limiter
 	logger  *slog.Logger
+
+	mu             sync.Mutex
+	reconcileReady time.Time
 }
 
 // New returns rush's handler.
@@ -55,17 +71,27 @@ func New(svc *order.Service, room *queue.Room, logger *slog.Logger, o Options) h
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok\n")) })
 	mux.HandleFunc("POST /v1/buyers", s.newBuyer)
 	mux.HandleFunc("POST /v1/sales", s.openSale)
+	mux.HandleFunc("GET /v1/sales/current", s.currentSale)
 	mux.HandleFunc("GET /v1/sales/{id}", s.sale)
+	mux.HandleFunc("POST /v1/sales/{id}/close", s.closeSale)
+	mux.HandleFunc("GET /v1/sales/{id}/reconciliation", s.reconciliation)
+	mux.HandleFunc("POST /v1/sales/{id}/reconciliation", s.auth(s.reconcile))
+	mux.HandleFunc("GET /v1/sales/{id}/webhooks", s.webhooks)
+	mux.HandleFunc("GET /v1/sales/{id}/buyers", s.virtualBuyers)
+	mux.HandleFunc("GET /v1/ledger", s.ledger)
+	mux.HandleFunc("POST /v1/faults/ledger-leader", s.auth(s.killLeader))
+	mux.HandleFunc("POST /v1/faults/webhooks", s.auth(s.breakWebhooks))
 	mux.HandleFunc("POST /v1/sales/{id}/queue", s.auth(s.join))
 	mux.HandleFunc("GET /v1/sales/{id}/queue", s.auth(s.where))
 	mux.HandleFunc("POST /v1/orders", s.auth(s.createOrder))
 	mux.HandleFunc("GET /v1/orders", s.auth(s.orders))
 	mux.HandleFunc("GET /v1/orders/{id}", s.auth(s.order))
+	mux.HandleFunc("GET /v1/orders/{id}/payment", s.auth(s.payment))
 	mux.HandleFunc("POST /v1/orders/{id}/pay", s.auth(s.pay))
 	mux.HandleFunc("POST /v1/orders/{id}/cancel", s.auth(s.cancel))
 	mux.HandleFunc("POST /v1/orders/{id}/refund", s.auth(s.refund))
 	mux.HandleFunc("POST /v1/tickets/admit", s.admit)
-	mux.Handle("POST "+HooksPath+"/{session}", svc.Receiver().Handler(HooksPath))
+	mux.Handle("POST "+HooksPath+"/{session}", s.receiver(svc.Receiver().Handler(HooksPath)))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "no such route", nil)
 	})
@@ -186,9 +212,11 @@ func (s *server) newBuyer(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{"id": b.ID, "token": token, "expires_at": b.ExpiresAt})
 }
 
+// openSale opens a sale: as asked, with the admin token; otherwise a
+// buyer starts the visitors' sale, one at a time.
 func (s *server) openSale(w http.ResponseWriter, r *http.Request) {
 	if s.AdminToken == "" || bearer(r) != s.AdminToken {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "opening a sale takes the admin token", nil)
+		s.auth(s.startSale)(w, r)
 		return
 	}
 	var in struct {
@@ -209,7 +237,31 @@ func (s *server) openSale(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, sale)
 }
 
-// saleView is a sale with its seats as the inventory counts them.
+func (s *server) startSale(w http.ResponseWriter, r *http.Request) {
+	sale, err := s.svc.StartSale(r.Context())
+	var (
+		busy *order.BusyError
+		cool *order.CooldownError
+	)
+	switch {
+	case errors.As(err, &busy):
+		writeError(w, http.StatusConflict, "sale_under_way", err.Error(), map[string]any{"sale": busy.Sale.ID})
+	case errors.As(err, &cool):
+		retryAfter(w, time.Until(cool.ReadyAt))
+		writeError(w, http.StatusTooManyRequests, "sale_cooldown", err.Error(), map[string]any{"ready_at": cool.ReadyAt})
+	case err != nil:
+		s.fail(w, r, err)
+	default:
+		writeJSON(w, http.StatusCreated, sale)
+	}
+}
+
+func retryAfter(w http.ResponseWriter, d time.Duration) {
+	w.Header().Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(d.Seconds())))))
+}
+
+// saleView is a sale with its seats as the inventory counts them; a
+// closed sale's, as its tickets have them.
 type saleView struct {
 	order.Sale
 	Capacity int                            `json:"capacity"`
@@ -219,20 +271,46 @@ type saleView struct {
 	SeatMap  map[string]inventory.SeatState `json:"seat_map"`
 }
 
+func (s *server) viewSale(ctx context.Context, sale order.Sale) (saleView, error) {
+	v := saleView{Sale: sale, Capacity: len(sale.Seats)}
+	switch sale.Status {
+	case order.SaleOpen, order.SaleClosing:
+		t, err := s.svc.Seats(ctx, sale.ID)
+		if err != nil {
+			return v, err
+		}
+		if !t.Closing {
+			v.Capacity, v.Free, v.Held, v.Sold, v.SeatMap = t.Capacity, t.Free, t.Held, t.Sold, t.Seats
+			return v, nil
+		}
+		fallthrough
+	case order.SaleClosed:
+		sold, err := s.svc.SoldSeats(ctx, sale.ID)
+		if err != nil {
+			return v, err
+		}
+		v.SeatMap = map[string]inventory.SeatState{}
+		for _, seat := range sale.Seats {
+			v.SeatMap[seat] = inventory.Free
+		}
+		for _, seat := range sold {
+			v.SeatMap[seat] = inventory.Sold
+		}
+		v.Sold, v.Free = len(sold), v.Capacity-len(sold)
+	}
+	return v, nil
+}
+
 func (s *server) sale(w http.ResponseWriter, r *http.Request) {
 	sale, err := s.svc.Sale(r.Context(), r.PathValue("id"))
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	v := saleView{Sale: sale}
-	if sale.Status == "open" {
-		t, err := s.svc.Seats(r.Context(), sale.ID)
-		if err != nil {
-			s.fail(w, r, err)
-			return
-		}
-		v.Capacity, v.Free, v.Held, v.Sold, v.SeatMap = t.Capacity, t.Free, t.Held, t.Sold, t.Seats
+	v, err := s.viewSale(r.Context(), sale)
+	if err != nil {
+		s.fail(w, r, err)
+		return
 	}
 	writeJSON(w, http.StatusOK, v)
 }

@@ -178,6 +178,18 @@ func (c *Client) Session(ctx context.Context, session string) (Session, error) {
 	return s, err
 }
 
+// EndSession ends one of rush's sessions, once its sale is over: settle
+// takes no more requests for it and closes it when its payments are done.
+// A session that has ended already, or is gone, is no error.
+func (c *Client) EndSession(ctx context.Context, session string) error {
+	err := c.do(ctx, "POST", "/v1/session/end", session, "", nil, nil)
+	var e *Error
+	if errors.As(err, &e) && (e.Code == "session_expired" || e.Code == "session_not_found") {
+		return nil
+	}
+	return err
+}
+
 // CreatePayment makes a payment in a session. The same key always means
 // the same payment: repeated, it returns the payment the first call made.
 func (c *Client) CreatePayment(ctx context.Context, session, idempotencyKey string, np NewPayment) (Payment, error) {
@@ -250,7 +262,8 @@ func (c *Client) do(ctx context.Context, method, path, session, key string, in, 
 			return err
 		}
 	}
-	repeatable := method == "GET" || key != "" || path == "/v1/platform/sessions"
+	// Opening and ending a session are the same request each time.
+	repeatable := method == "GET" || key != "" || path == "/v1/platform/sessions" || path == "/v1/session/end"
 	wait := c.Backoff[0]
 	for {
 		err := c.try(ctx, method, path, session, key, body, out)
@@ -308,6 +321,9 @@ func (c *Client) try(ctx context.Context, method, path, session, key string, bod
 			e.RetryAfter = time.Duration(s) * time.Second
 		}
 		return e
+	}
+	if out == nil {
+		return nil
 	}
 	if err = json.Unmarshal(raw, out); err != nil {
 		return fmt.Errorf("%w: unreadable answer: %w", ErrUnknown, err)
