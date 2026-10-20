@@ -722,6 +722,27 @@ func TestChecksCatchBrokenInventories(t *testing.T) {
 			t.Errorf("%s: tally passes", name)
 		}
 	}
+	// Pages read at different moments: the venue after an order of one
+	// more seat was marked, the sold account before a seat was held. Only
+	// SeatsOf takes them, counting the seats; but not a broken seat.
+	skewed := slices.Clone(accounts)
+	skewed[find("venue")].DebitsPosted++
+	skewed[find("sold")].CreditsPending--
+	if _, err := TallyOf("s1", skewed); err == nil {
+		t.Error("tally takes accounts of different moments")
+	}
+	if got, err := SeatsOf("s1", skewed); err != nil || got.Free != 1 || got.Held != 1 || got.Sold != 2 || got.Capacity != 4 {
+		t.Errorf("seats of different moments: %+v %v", got, err)
+	}
+	broken := slices.Clone(accounts)
+	broken[find("s.A1")].DebitsPosted = 2
+	if _, err := SeatsOf("s1", broken); err == nil {
+		t.Error("seats takes a seat sold twice")
+	}
+	// The sale removed after its first page was read.
+	if got, err := SeatsOf("s1", slices.Delete(slices.Clone(accounts), find("venue"), find("venue")+1)); err != nil || !got.Closing {
+		t.Errorf("seats of a sale removed meanwhile: %+v %v", got, err)
+	}
 	seats := map[string]int{"a": 2, "b": 1, "c": 1}
 	findTransfer := func(id string) int {
 		for j, t := range transfers {

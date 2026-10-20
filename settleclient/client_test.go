@@ -113,3 +113,18 @@ func TestGivesUpWithUnknown(t *testing.T) {
 		t.Fatalf("%d tries", len(f.got))
 	}
 }
+
+func TestAllPayments(t *testing.T) {
+	c, f := setup(t, status(200, `{"data":[{"id":"pay_3"},{"id":"pay_2"}],"has_more":true}`), status(503, ``),
+		status(200, `{"data":[{"id":"pay_1"}],"has_more":false}`))
+	ps, err := c.AllPayments(context.Background(), "ses_1")
+	if err != nil || len(ps) != 3 || ps[0].ID != "pay_3" || ps[2].ID != "pay_1" {
+		t.Fatalf("%+v %v", ps, err)
+	}
+	if q := f.got[0].URL.RawQuery; q != "limit=50" {
+		t.Fatalf("first page: %s", q)
+	}
+	if q := f.got[2].URL.RawQuery; q != "limit=50&starting_after=pay_2" {
+		t.Fatalf("second page, asked again after a 503: %s", q)
+	}
+}

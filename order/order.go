@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"conveyor"
@@ -51,6 +52,12 @@ type Config struct {
 	AwaitFor, PollEvery time.Duration
 	// MaxAttempts is how often a saga step is tried.
 	MaxAttempts int
+	// SeatsFor is how long a count of a sale's seats is reused, so that
+	// many buyers looking at once ask the ledger once.
+	SeatsFor time.Duration
+	// Gate, if set, lets buyers in: a new order is made only with an entry
+	// it accepts.
+	Gate Gate
 	// Crash, if set, is called before and after every job, at
 	// "<kind>:before" and "<kind>:after", and between settle making a
 	// payment and rush recording it, at "rush.pay.charge:paid": an error
@@ -59,9 +66,16 @@ type Config struct {
 	Crash func(point, order string) error
 }
 
+// Gate lets buyers into a sale, as its waiting room does.
+type Gate interface {
+	// Let returns nil if entry lets the buyer make orders in the sale,
+	// ErrNoEntry or ErrEntryExpired if not.
+	Let(entry, buyer, sale string) error
+}
+
 var DefaultConfig = Config{Reservation: 2 * time.Minute, PerBuyer: 4, BuyerTTL: time.Hour,
 	LedgerTimeout: 10 * time.Second, SettleTimeout: 20 * time.Second, AwaitFor: 20 * time.Second,
-	PollEvery: 2 * time.Second, MaxAttempts: 200}
+	PollEvery: 2 * time.Second, MaxAttempts: 200, SeatsFor: 250 * time.Millisecond}
 
 var (
 	ErrNotFound     = errors.New("no such thing")
@@ -72,6 +86,8 @@ var (
 	ErrTicketUsed   = errors.New("a ticket of the order was used")
 	ErrForged       = errors.New("not a ticket code")
 	ErrRevoked      = errors.New("the ticket was refunded")
+	ErrNoEntry      = errors.New("making an order takes an entry from the sale's waiting room")
+	ErrEntryExpired = errors.New("the entry from the waiting room has expired")
 )
 
 // InvalidError is a request that makes no sense.
@@ -89,6 +105,12 @@ type LimitError struct{ Max, Have, Want int }
 func (e *LimitError) Error() string {
 	return fmt.Sprintf("a buyer may have %d seats of a sale: you have %d and want %d more", e.Max, e.Have, e.Want)
 }
+
+// TakenError is an order refused before it was made, for a seat that was
+// lately not free.
+type TakenError struct{ Seat string }
+
+func (e *TakenError) Error() string { return "seat " + e.Seat + " is taken" }
 
 // StateError is an action the order's status does not allow.
 type StateError struct{ Action, Status string }
@@ -114,6 +136,7 @@ type Service struct {
 	signer   ticket.Signer
 	logger   *slog.Logger
 	waiters  waiters
+	seats    seatCache
 	now      func() time.Time
 }
 
@@ -122,7 +145,7 @@ type Service struct {
 func New(pool *pgxpool.Pool, c *conveyor.Client, inv *inventory.Inventory, sc *settleclient.Client, signer ticket.Signer,
 	cfg Config, logger *slog.Logger) *Service {
 	return &Service{Config: cfg, pool: pool, conveyor: c, inv: inv, settle: sc, signer: signer, logger: logger,
-		waiters: waiters{m: map[string]chan struct{}{}}, now: time.Now}
+		waiters: waiters{m: map[string]chan struct{}{}}, seats: seatCache{m: map[string]*cachedTally{}}, now: time.Now}
 }
 
 func (s *Service) tx(ctx context.Context, fn func(pgx.Tx) error) error {
@@ -201,11 +224,76 @@ func (s *Service) Sale(ctx context.Context, id string) (Sale, error) {
 	return loadSale(ctx, s.pool, id)
 }
 
-// Seats counts a sale's seats as the inventory has them.
+type seatCache struct {
+	mu sync.Mutex
+	m  map[string]*cachedTally
+}
+
+type cachedTally struct {
+	t   inventory.Tally
+	err error
+	at  time.Time
+	// busy is closed when the count under way ends; nil if none is.
+	busy chan struct{}
+}
+
+// Seats counts a sale's seats as the inventory has them, up to SeatsFor
+// ago; a failure to count is reused as long. The tally may be shared: it
+// must not be changed.
 func (s *Service) Seats(ctx context.Context, sale string) (inventory.Tally, error) {
+	if s.SeatsFor <= 0 {
+		return s.tally(ctx, sale)
+	}
+	s.seats.mu.Lock()
+	c := s.seats.m[sale]
+	if c == nil {
+		c = &cachedTally{}
+		s.seats.m[sale] = c
+	}
+	if !c.at.IsZero() && s.now().Sub(c.at) < s.SeatsFor {
+		s.seats.mu.Unlock()
+		return c.t, c.err
+	}
+	// One count at a time asks the ledger, whoever waits for it.
+	done := c.busy
+	if done == nil {
+		done = make(chan struct{})
+		c.busy = done
+		go func() {
+			t, err := s.tally(context.Background(), sale)
+			s.seats.mu.Lock()
+			c.t, c.err, c.at, c.busy = t, err, s.now(), nil
+			s.seats.mu.Unlock()
+			close(done)
+		}()
+	}
+	s.seats.mu.Unlock()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		return inventory.Tally{}, ctx.Err()
+	}
+	s.seats.mu.Lock()
+	defer s.seats.mu.Unlock()
+	return c.t, c.err
+}
+
+// seatsNow returns the sale's count of seats if one was made less than
+// SeatsFor ago, without asking the ledger.
+func (s *Service) seatsNow(sale string) (inventory.Tally, bool) {
+	s.seats.mu.Lock()
+	defer s.seats.mu.Unlock()
+	c := s.seats.m[sale]
+	if s.SeatsFor <= 0 || c == nil || c.err != nil || c.at.IsZero() || s.now().Sub(c.at) >= s.SeatsFor {
+		return inventory.Tally{}, false
+	}
+	return c.t, true
+}
+
+func (s *Service) tally(ctx context.Context, sale string) (inventory.Tally, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.LedgerTimeout)
 	defer cancel()
-	return s.inv.Tally(ctx, sale)
+	return s.inv.Seats(ctx, sale)
 }
 
 // Buyers
@@ -243,10 +331,12 @@ func (s *Service) Authenticate(ctx context.Context, token string) (Buyer, error)
 
 // Orders
 
-// NewOrder is an order to make: seats of a sale.
+// NewOrder is an order to make: seats of a sale, by a buyer the sale's
+// Gate let in with Entry.
 type NewOrder struct {
 	Sale  string
 	Seats []string
+	Entry string
 }
 
 func validKey(key string) bool {
@@ -265,7 +355,10 @@ func validKey(key string) bool {
 // same key with the same request returns the order it made, and sends a
 // hold whose outcome was not learned again. The order is held, or
 // rejected if the seats were not to be had; holding, if the inventory did
-// not answer in time. created tells a new order from one made before.
+// not answer in time; or it is not made, a *TakenError, if a count of the
+// seats made less than SeatsFor ago has one of them taken. created tells a
+// new order from one made before. Only a new order needs an entry: the
+// same request made again finds its order after the entry has expired.
 func (s *Service) CreateOrder(ctx context.Context, b Buyer, key string, no NewOrder) (o Order, created bool, err error) {
 	if !validKey(key) {
 		return Order{}, false, invalid("an Idempotency-Key of 1 to 64 printable characters is required")
@@ -307,6 +400,20 @@ func (s *Service) CreateOrder(ctx context.Context, b Buyer, key string, no NewOr
 		for _, seat := range seats {
 			if !slices.Contains(sale.Seats, seat) {
 				return invalid("the venue has no seat %q", seat)
+			}
+		}
+		if s.Gate != nil {
+			if err = s.Gate.Let(no.Entry, b.ID, sale.ID); err != nil {
+				return err
+			}
+		}
+		// A seat a fresh count has taken is refused here, cheaply; only the
+		// ledger gives seats.
+		if t, ok := s.seatsNow(sale.ID); ok {
+			for _, seat := range seats {
+				if st, ok := t.Seats[seat]; ok && st != inventory.Free {
+					return &TakenError{Seat: seat}
+				}
 			}
 		}
 		var have int

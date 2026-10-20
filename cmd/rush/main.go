@@ -3,8 +3,8 @@
 //
 // Environment: DATABASE_URL; RUSH_LEDGER_TOKEN, the ledger nodes' token;
 // RUSH_SETTLE_KEY, rush's platform key at settle; RUSH_TICKET_SECRET, at
-// least 32 bytes, signs ticket codes; RUSH_ADMIN_TOKEN, if set, lets its
-// bearer open sales.
+// least 32 bytes, signs ticket codes and waiting room entries;
+// RUSH_ADMIN_TOKEN, if set, lets its bearer open sales.
 package main
 
 import (
@@ -28,8 +28,10 @@ import (
 	"github.com/Easlkad/rush/inventory"
 	"github.com/Easlkad/rush/ledger"
 	"github.com/Easlkad/rush/order"
+	"github.com/Easlkad/rush/queue"
 	"github.com/Easlkad/rush/settleclient"
 	"github.com/Easlkad/rush/ticket"
+	"github.com/Easlkad/throttle"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -50,6 +52,11 @@ func run() error {
 		workers     = flag.Int("workers", 16, "saga steps run at once")
 		reservation = flag.Duration("reservation", order.DefaultConfig.Reservation, "how long an unpaid order holds its seats")
 		perBuyer    = flag.Int("per-buyer", order.DefaultConfig.PerBuyer, "seats of a sale a buyer may have")
+		admitRate   = flag.Int("admit-rate", queue.DefaultConfig.Rate, "buyers a second let in from a sale's waiting room")
+		admitBurst  = flag.Int("admit-burst", queue.DefaultConfig.Burst, "buyers let in at once after the waiting room stood empty")
+		entryTTL    = flag.Duration("entry-ttl", queue.DefaultConfig.EntryTTL, "how long a buyer let in may make orders")
+		buyerRate   = flag.Int("buyer-rate", 5, "requests a second a buyer may make, in bursts of four times that")
+		dbConns     = flag.Int("db-conns", 20, "Postgres connections, at most")
 	)
 	flag.Parse()
 	nodes, err := parseNodes(*ledgerFlag)
@@ -69,7 +76,15 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	pool, err := pgxpool.New(ctx, os.Getenv("DATABASE_URL"))
+	pcfg, err := pgxpool.ParseConfig(os.Getenv("DATABASE_URL"))
+	if err != nil {
+		return fmt.Errorf("DATABASE_URL: %w", err)
+	}
+	if *dbConns < 4 {
+		return errors.New("-db-conns: at least 4")
+	}
+	pcfg.MaxConns = int32(*dbConns)
+	pool, err := pgxpool.NewWithConfig(ctx, pcfg)
 	if err != nil {
 		return err
 	}
@@ -77,6 +92,16 @@ func run() error {
 	if err = order.Migrate(ctx, pool); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
+	if err = queue.Migrate(ctx, pool); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
+	qcfg := queue.DefaultConfig
+	qcfg.Rate, qcfg.Burst, qcfg.EntryTTL = *admitRate, *admitBurst, *entryTTL
+	room, err := queue.New(pool, signer, qcfg)
+	if err != nil {
+		return err
+	}
+	defer room.Close()
 	ccfg := conveyor.Config{Queues: map[string]int{order.Queue: *workers}, Logger: logger,
 		RetryBase: 200 * time.Millisecond, RetryMax: 5 * time.Second}
 	producer, err := conveyor.NewClient(pool, nil, ccfg)
@@ -84,7 +109,7 @@ func run() error {
 		return err
 	}
 	cfg := order.DefaultConfig
-	cfg.Reservation, cfg.PerBuyer = *reservation, *perBuyer
+	cfg.Reservation, cfg.PerBuyer, cfg.Gate = *reservation, *perBuyer, room
 	inv := inventory.New(ledger.New(nodes, os.Getenv("RUSH_LEDGER_TOKEN"), *sessions))
 	sc := settleclient.New(*settleURL, os.Getenv("RUSH_SETTLE_KEY"), nil)
 	svc := order.New(pool, producer, inv, sc, signer, cfg, logger)
@@ -102,7 +127,12 @@ func run() error {
 	done := make(chan error, 1)
 	go func() { done <- runner.Run(ctx) }()
 
-	srv := &http.Server{Addr: *addr, Handler: api.New(svc, logger, api.Options{AdminToken: os.Getenv("RUSH_ADMIN_TOKEN")}),
+	if *buyerRate < 1 {
+		return errors.New("-buyer-rate must be positive")
+	}
+	limit := throttle.TokenBucket{Capacity: 4 * *buyerRate, Rate: throttle.PerSecond(*buyerRate)}
+	handler := api.New(svc, room, logger, api.Options{AdminToken: os.Getenv("RUSH_ADMIN_TOKEN"), PerBuyer: &limit})
+	srv := &http.Server{Addr: *addr, Handler: handler,
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second}
 	go func() {
 		<-ctx.Done()

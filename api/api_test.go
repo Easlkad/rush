@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Easlkad/rush/api"
 	"github.com/Easlkad/rush/internal/stacktest"
 	"github.com/Easlkad/rush/order"
 )
@@ -95,6 +96,8 @@ type buyer struct {
 	s     *stacktest.Stack
 	t     *testing.T
 	token string
+	// entries has the buyer's entry of each sale it was let into.
+	entries *sync.Map
 }
 
 func newBuyer(t *testing.T, s *stacktest.Stack) buyer {
@@ -103,12 +106,34 @@ func newBuyer(t *testing.T, s *stacktest.Stack) buyer {
 	if st := s.Do("POST", "/v1/buyers", "", "", nil, &out); st != 201 || !strings.HasPrefix(out.Token, "rush_buyer_") {
 		t.Fatalf("new buyer: %d %+v", st, out)
 	}
-	return buyer{s: s, t: t, token: out.Token}
+	return buyer{s: s, t: t, token: out.Token, entries: &sync.Map{}}
+}
+
+// entry lets the buyer into the sale, the first time; there is none for a
+// sale that is not.
+func (b buyer) entry(sale string) string {
+	if e, ok := b.entries.Load(sale); ok {
+		return e.(string)
+	}
+	if st := b.s.Do("GET", "/v1/sales/"+sale, "", "", nil, nil); st == 404 {
+		return ""
+	}
+	e := b.s.Enter(b.token, sale)
+	b.entries.Store(sale, e)
+	return e
 }
 
 func (b buyer) order(key, sale string, seats ...string) (int, orderOut) {
+	return b.orderWith(b.entry(sale), key, sale, seats...)
+}
+
+func (b buyer) orderWith(entry, key, sale string, seats ...string) (int, orderOut) {
 	var o orderOut
-	st := b.s.Do("POST", "/v1/orders", b.token, key, map[string]any{"sale": sale, "seats": seats}, &o)
+	h := map[string]string{api.EntryHeader: entry}
+	if key != "" {
+		h["Idempotency-Key"] = key
+	}
+	st := b.s.DoWith("POST", "/v1/orders", b.token, h, map[string]any{"sale": sale, "seats": seats}, &o)
 	if o.Error != nil && o.Error.Order != nil {
 		o.ID, o.Status, o.Reason = o.Error.Order.ID, o.Error.Order.Status, o.Error.Order.Reason
 	}
@@ -211,6 +236,7 @@ func TestOrders(t *testing.T) {
 	if st, o := a.order("a3", sale, "A5"); st != 409 || o.code() != "seat_limit" {
 		t.Fatalf("a fifth seat: %d %+v", st, o)
 	}
+	c.entry(sale)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	got := map[int]int{}
@@ -225,6 +251,7 @@ func TestOrders(t *testing.T) {
 	// The same order sent ten times at once is made once.
 	ids := map[string]bool{}
 	d := newBuyer(t, s)
+	d.entry(sale)
 	for range 10 {
 		wg.Go(func() {
 			_, o := d.order("same", sale, "C1", "C2")
@@ -401,27 +428,39 @@ func TestReservationExpires(t *testing.T) {
 	if st, o := a.pay(slow.ID, "ok"); st != 202 || o.Status != order.Paying {
 		t.Fatalf("paying: %d %+v", st, o)
 	}
-	var taken orderOut
-	for deadline := time.Now().Add(10 * time.Second); taken.Status != order.Held; time.Sleep(20 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("the late order's seat never came free: %+v", taken)
+	// The seat is b's to buy. On a busy machine b's own payment may take
+	// longer than the reservation too: b then holds it again and pays again.
+	late := 0
+	for {
+		var taken orderOut
+		for deadline := time.Now().Add(10 * time.Second); taken.Status != order.Held; time.Sleep(20 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("the late order's seat never came free: %+v", taken)
+			}
+			_, taken = b.order(fmt.Sprint("b", time.Now().UnixNano()), sale, "A2")
 		}
-		_, taken = b.order(fmt.Sprint("b", time.Now().UnixNano()), sale, "A2")
-	}
-	b.pay(taken.ID, "ok")
-	slow = a.wait(slow.ID, order.Refunded, order.Confirmed)
-	if slow.Status != order.Refunded || slow.Reason != order.ReasonLatePayment || len(slow.Tickets) != 0 {
-		t.Fatalf("paid too late: %+v: %s", slow, slow.timeline())
-	}
-	if !strings.Contains(slow.timeline(), "released before the payment") {
-		t.Errorf("timeline: %s", slow.timeline())
-	}
-	if taken = b.wait(taken.ID, order.Confirmed, order.Refunded); taken.Status != order.Confirmed {
-		t.Fatalf("the seat's next buyer: %+v: %s", taken, taken.timeline())
+		b.pay(taken.ID, "ok")
+		if late == 0 {
+			slow = a.wait(slow.ID, order.Refunded, order.Confirmed)
+			if slow.Status != order.Refunded || slow.Reason != order.ReasonLatePayment || len(slow.Tickets) != 0 {
+				t.Fatalf("paid too late: %+v: %s", slow, slow.timeline())
+			}
+			if !strings.Contains(slow.timeline(), "released before the payment") {
+				t.Errorf("timeline: %s", slow.timeline())
+			}
+		}
+		taken = b.wait(taken.ID, order.Confirmed, order.Refunded)
+		if taken.Status == order.Confirmed {
+			break
+		}
+		if late++; taken.Reason != order.ReasonLatePayment || late == 5 {
+			t.Fatalf("the seat's next buyer: %+v: %s", taken, taken.timeline())
+		}
+		t.Logf("b paid too late, %d times", late)
 	}
 	s.WaitSettled(sale, 30*time.Second)
 	sum := s.Check(sale)
-	if sum[order.Confirmed] != 1 || sum[order.Refunded] != 1 {
+	if sum[order.Confirmed] != 1 || sum[order.Refunded] != 1+late {
 		t.Fatalf("%v", sum)
 	}
 }
@@ -501,6 +540,7 @@ func TestCrashes(t *testing.T) {
 	}
 	for i := range 18 {
 		b := newBuyer(t, s)
+		b.entry(sale)
 		mu.Lock()
 		rng := rand.New(rand.NewPCG(rng.Uint64(), uint64(i)))
 		mu.Unlock()

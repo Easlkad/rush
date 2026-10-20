@@ -5,6 +5,8 @@ name: rush
 services:
   postgres:
     image: postgres:18
+    # The test packages run at once, each with whole stacks and their pools.
+    command: ["postgres", "-c", "max_connections=300"]
     environment:
       POSTGRES_USER: rush
       POSTGRES_PASSWORD: rush

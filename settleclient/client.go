@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -195,9 +196,39 @@ func (c *Client) Payment(ctx context.Context, session, id string) (Payment, erro
 // Payments lists a session's latest payments, up to limit (settle allows
 // 50), the latest first.
 func (c *Client) Payments(ctx context.Context, session string, limit int) ([]Payment, error) {
-	var out struct{ Data []Payment }
-	err := c.do(ctx, "GET", "/v1/payments?limit="+strconv.Itoa(limit), session, "", nil, &out)
-	return out.Data, err
+	ps, _, err := c.page(ctx, session, limit, "")
+	return ps, err
+}
+
+// AllPayments lists all of a session's payments, the latest first, a page
+// at a time.
+func (c *Client) AllPayments(ctx context.Context, session string) ([]Payment, error) {
+	var all []Payment
+	after := ""
+	for {
+		ps, more, err := c.page(ctx, session, 50, after)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, ps...)
+		if !more || len(ps) == 0 {
+			return all, nil
+		}
+		after = ps[len(ps)-1].ID
+	}
+}
+
+func (c *Client) page(ctx context.Context, session string, limit int, after string) ([]Payment, bool, error) {
+	var out struct {
+		Data    []Payment
+		HasMore bool `json:"has_more"`
+	}
+	path := "/v1/payments?limit=" + strconv.Itoa(limit)
+	if after != "" {
+		path += "&starting_after=" + url.QueryEscape(after)
+	}
+	err := c.do(ctx, "GET", path, session, "", nil, &out)
+	return out.Data, out.HasMore, err
 }
 
 // Refund asks settle to refund a succeeded payment. Its outcome comes

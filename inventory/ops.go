@@ -162,7 +162,20 @@ func (inv *Inventory) Expire(ctx context.Context, now time.Time) (int, error) {
 	return released, nil
 }
 
-// Tally counts a sale's seats and checks that they add up.
+// Seats counts a sale's seats as they are, each seat as its account has it.
+// The accounts are read in pages, which are not one moment, so they are
+// not checked against each other: Tally does that, for a sale nothing
+// writes to meanwhile.
+func (inv *Inventory) Seats(ctx context.Context, sale string) (Tally, error) {
+	accounts, err := ledger.ListAccountsOf(ctx, inv.ledger, SalePrefix(sale))
+	if err != nil {
+		return Tally{}, err
+	}
+	return SeatsOf(sale, accounts)
+}
+
+// Tally counts a sale's seats and checks that they add up, for a sale
+// nothing writes to while its pages are read.
 func (inv *Inventory) Tally(ctx context.Context, sale string) (Tally, error) {
 	accounts, err := ledger.ListAccountsOf(ctx, inv.ledger, SalePrefix(sale))
 	if err != nil {

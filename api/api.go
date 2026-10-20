@@ -1,6 +1,8 @@
 // Package api is rush's public HTTP API, and the receiver of settle's
 // webhooks. Buyers authenticate with the bearer token POST /v1/buyers
-// gives them; making an order takes an Idempotency-Key.
+// gives them, and each is held to a request rate. A buyer joins a sale's
+// waiting room and, let in, makes orders with the entry it gives, in the
+// Rush-Entry header; making an order also takes an Idempotency-Key.
 package api
 
 import (
@@ -8,37 +10,54 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Easlkad/rush/inventory"
 	"github.com/Easlkad/rush/order"
+	"github.com/Easlkad/rush/queue"
+	"github.com/Easlkad/throttle"
 )
 
 // HooksPath is where settle delivers its webhooks, followed by the
 // session's ID.
 const HooksPath = "/hooks/settle"
 
+// EntryHeader carries the entry the waiting room gave.
+const EntryHeader = "Rush-Entry"
+
 type Options struct {
 	// AdminToken, if set, lets its bearer open sales.
 	AdminToken string
+	// PerBuyer, if set, limits each buyer's requests; it is kept in the
+	// process.
+	PerBuyer *throttle.TokenBucket
 }
 
 type server struct {
 	Options
-	svc    *order.Service
-	logger *slog.Logger
+	svc     *order.Service
+	room    *queue.Room
+	limiter throttle.Limiter
+	logger  *slog.Logger
 }
 
 // New returns rush's handler.
-func New(svc *order.Service, logger *slog.Logger, o Options) http.Handler {
-	s := &server{Options: o, svc: svc, logger: logger}
+func New(svc *order.Service, room *queue.Room, logger *slog.Logger, o Options) http.Handler {
+	s := &server{Options: o, svc: svc, room: room, logger: logger}
+	if o.PerBuyer != nil {
+		s.limiter = throttle.NewMemory(*o.PerBuyer)
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok\n")) })
 	mux.HandleFunc("POST /v1/buyers", s.newBuyer)
 	mux.HandleFunc("POST /v1/sales", s.openSale)
 	mux.HandleFunc("GET /v1/sales/{id}", s.sale)
+	mux.HandleFunc("POST /v1/sales/{id}/queue", s.auth(s.join))
+	mux.HandleFunc("GET /v1/sales/{id}/queue", s.auth(s.where))
 	mux.HandleFunc("POST /v1/orders", s.auth(s.createOrder))
 	mux.HandleFunc("GET /v1/orders", s.auth(s.orders))
 	mux.HandleFunc("GET /v1/orders/{id}", s.auth(s.order))
@@ -75,6 +94,7 @@ func (s *server) fail(w http.ResponseWriter, r *http.Request, err error) {
 		limit   *order.LimitError
 		state   *order.StateError
 		used    *order.UsedError
+		taken   *order.TakenError
 	)
 	switch {
 	case errors.As(err, &invalid):
@@ -87,6 +107,8 @@ func (s *server) fail(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, http.StatusUnprocessableEntity, "idempotency_key_reused", err.Error(), nil)
 	case errors.Is(err, order.ErrSaleNotOpen):
 		writeError(w, http.StatusConflict, "sale_not_open", err.Error(), nil)
+	case errors.As(err, &taken):
+		writeError(w, http.StatusConflict, order.ReasonSeatTaken, "the order did not get its seats", map[string]any{"seat": taken.Seat})
 	case errors.As(err, &limit):
 		writeError(w, http.StatusConflict, "seat_limit", err.Error(), map[string]any{"limit": limit.Max, "have": limit.Have})
 	case errors.As(err, &state):
@@ -101,6 +123,12 @@ func (s *server) fail(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, http.StatusConflict, "ticket_revoked", err.Error(), nil)
 	case errors.As(err, &used):
 		writeError(w, http.StatusConflict, "ticket_already_used", err.Error(), map[string]any{"used_at": used.At})
+	case errors.Is(err, order.ErrNoEntry):
+		writeError(w, http.StatusForbidden, "entry_required", err.Error(), nil)
+	case errors.Is(err, order.ErrEntryExpired):
+		writeError(w, http.StatusForbidden, "entry_expired", err.Error(), nil)
+	case errors.Is(err, queue.ErrNotInLine):
+		writeError(w, http.StatusNotFound, "not_in_line", err.Error(), nil)
 	case errors.Is(err, context.DeadlineExceeded):
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "rush did not finish in time; try again", nil)
 	default:
@@ -133,6 +161,15 @@ func (s *server) auth(h http.HandlerFunc) http.HandlerFunc {
 		if err != nil {
 			s.fail(w, r, err)
 			return
+		}
+		if s.limiter != nil {
+			// Memory does not fail.
+			res, _ := s.limiter.Allow(r.Context(), b.ID)
+			if !res.Allowed {
+				w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(res.RetryAfter.Seconds()))))
+				writeError(w, http.StatusTooManyRequests, "rate_limited", "too many requests from this buyer; slow down", nil)
+				return
+			}
 		}
 		h(w, r.WithContext(context.WithValue(r.Context(), buyerKey{}, b)))
 	}
@@ -200,6 +237,47 @@ func (s *server) sale(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, v)
 }
 
+// placeView is a place in a sale's line, with the sale's seats as they
+// were counted lately, if the ledger answered: a buyer who sees none free
+// nor held may stop waiting.
+type placeView struct {
+	queue.Place
+	PollAfterMS int64 `json:"poll_after_ms,omitempty"`
+	Free        *int  `json:"free,omitempty"`
+	Held        *int  `json:"held,omitempty"`
+}
+
+func (s *server) place(w http.ResponseWriter, r *http.Request, status int, p queue.Place, err error) {
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	v := placeView{Place: p, PollAfterMS: p.PollAfter.Milliseconds()}
+	// The line does not wait long for the ledger.
+	ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+	defer cancel()
+	if t, err := s.svc.Seats(ctx, p.Sale); err == nil {
+		v.Free, v.Held = &t.Free, &t.Held
+	} else {
+		s.logger.Debug("counting seats for the waiting room", "sale", p.Sale, "err", err)
+	}
+	writeJSON(w, status, v)
+}
+
+func (s *server) join(w http.ResponseWriter, r *http.Request) {
+	p, created, err := s.room.Join(r.Context(), buyer(r), r.PathValue("id"))
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+	}
+	s.place(w, r, status, p, err)
+}
+
+func (s *server) where(w http.ResponseWriter, r *http.Request) {
+	p, err := s.room.Where(r.Context(), buyer(r), r.PathValue("id"))
+	s.place(w, r, http.StatusOK, p, err)
+}
+
 // orderView is an order with its timeline and its tickets.
 type orderView struct {
 	order.Order
@@ -238,7 +316,8 @@ func (s *server) createOrder(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &in) {
 		return
 	}
-	o, created, err := s.svc.CreateOrder(r.Context(), buyer(r), r.Header.Get("Idempotency-Key"), order.NewOrder{Sale: in.Sale, Seats: in.Seats})
+	o, created, err := s.svc.CreateOrder(r.Context(), buyer(r), r.Header.Get("Idempotency-Key"),
+		order.NewOrder{Sale: in.Sale, Seats: in.Seats, Entry: r.Header.Get(EntryHeader)})
 	if err != nil {
 		s.fail(w, r, err)
 		return

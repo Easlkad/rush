@@ -26,6 +26,7 @@ import (
 	"github.com/Easlkad/rush/inventory"
 	"github.com/Easlkad/rush/ledger"
 	"github.com/Easlkad/rush/order"
+	"github.com/Easlkad/rush/queue"
 	"github.com/Easlkad/rush/settleclient"
 	"github.com/Easlkad/rush/ticket"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -39,6 +40,10 @@ var Config = order.Config{Reservation: 30 * time.Second, PerBuyer: 4, BuyerTTL: 
 	LedgerTimeout: 5 * time.Second, SettleTimeout: 5 * time.Second, AwaitFor: 3 * time.Second,
 	PollEvery: 300 * time.Millisecond, MaxAttempts: 1000}
 
+// QueueConfig is the waiting room tests start with: it lets everyone in
+// at once.
+var QueueConfig = queue.Config{Rate: 1000, Burst: 1000, EntryTTL: time.Minute, AdvanceEvery: 10 * time.Millisecond}
+
 // Stack is rush running.
 type Stack struct {
 	Ledger       *ledgertest.Cluster
@@ -46,6 +51,7 @@ type Stack struct {
 	Pool         *pgxpool.Pool
 	Inv          *inventory.Inventory
 	Svc          *order.Service
+	Room         *queue.Room
 	SettleClient *settleclient.Client
 	// URL is rush's API.
 	URL string
@@ -61,8 +67,14 @@ type Stack struct {
 	handler http.Handler
 }
 
-// Start runs rush with cfg.
+// Start runs rush with cfg and QueueConfig.
 func Start(t testing.TB, cfg order.Config) *Stack {
+	return StartWith(t, cfg, QueueConfig, api.Options{})
+}
+
+// StartWith runs rush with cfg, a waiting room of qcfg and the API's
+// options o, besides AdminToken.
+func StartWith(t testing.TB, cfg order.Config, qcfg queue.Config, o api.Options) *Stack {
 	t.Helper()
 	s := &Stack{t: t}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -98,6 +110,9 @@ func Start(t testing.TB, cfg order.Config) *Stack {
 	if err = order.Migrate(ctx, s.Pool); err != nil {
 		t.Fatal(err)
 	}
+	if err = queue.Migrate(ctx, s.Pool); err != nil {
+		t.Fatal(err)
+	}
 	s.ccfg = conveyor.Config{Queues: map[string]int{order.Queue: 16}, Logger: logger, PollInterval: 20 * time.Millisecond,
 		RetryBase: 20 * time.Millisecond, RetryMax: 500 * time.Millisecond, LeaseDuration: 3 * time.Second,
 		ShutdownTimeout: time.Second, RescueInterval: 100 * time.Millisecond}
@@ -111,6 +126,11 @@ func Start(t testing.TB, cfg order.Config) *Stack {
 	s.SettleClient = settleclient.New(s.Settle.URL, s.Settle.Key, nil)
 	s.SettleClient.Backoff = [2]time.Duration{10 * time.Millisecond, 200 * time.Millisecond}
 	signer, _ := ticket.New(strings.Repeat("stacktest", 4))
+	if s.Room, err = queue.New(s.Pool, signer, qcfg); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Room.Close() })
+	cfg.Gate = s.Room
 	s.Svc = order.New(s.Pool, producer, inv, s.SettleClient, signer, cfg, logger)
 	s.workers = &conveyor.Workers{}
 	if err = s.Svc.Register(s.workers); err != nil {
@@ -120,7 +140,8 @@ func Start(t testing.TB, cfg order.Config) *Stack {
 		t.Fatal(err)
 	}
 	s.mu.Lock()
-	s.handler = api.New(s.Svc, logger, api.Options{AdminToken: AdminToken})
+	o.AdminToken = AdminToken
+	s.handler = api.New(s.Svc, s.Room, logger, o)
 	s.mu.Unlock()
 	s.StartWorkers()
 	t.Cleanup(s.StopWorkers)
@@ -170,6 +191,16 @@ func (s *Stack) StopWorkers() {
 // returns the status.
 func (s *Stack) Do(method, path, token, key string, body, out any) int {
 	s.t.Helper()
+	h := map[string]string{}
+	if key != "" {
+		h["Idempotency-Key"] = key
+	}
+	return s.DoWith(method, path, token, h, body, out)
+}
+
+// DoWith is Do with the headers h.
+func (s *Stack) DoWith(method, path, token string, h map[string]string, body, out any) int {
+	s.t.Helper()
 	var r io.Reader
 	if body != nil {
 		b, _ := json.Marshal(body)
@@ -179,8 +210,8 @@ func (s *Stack) Do(method, path, token, key string, body, out any) int {
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	if key != "" {
-		req.Header.Set("Idempotency-Key", key)
+	for k, v := range h {
+		req.Header.Set(k, v)
 	}
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -195,5 +226,36 @@ func (s *Stack) Do(method, path, token, key string, body, out any) int {
 		}
 	}
 	return res.StatusCode
+}
 
+// Enter joins the sale's waiting room as the buyer whose token it is and
+// waits to be let in; it returns the entry.
+func (s *Stack) Enter(token, sale string) string {
+	s.t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	method := "POST"
+	for time.Now().Before(deadline) {
+		var p struct {
+			Status, Entry string
+			PollAfterMS   int64 `json:"poll_after_ms"`
+		}
+		st := s.Do(method, "/v1/sales/"+sale+"/queue", token, "", nil, &p)
+		if st == http.StatusTooManyRequests {
+			time.Sleep(200 * time.Millisecond)
+			continue
+		}
+		if st != 200 && st != 201 {
+			s.t.Fatalf("waiting room of %s: %d", sale, st)
+		}
+		switch p.Status {
+		case queue.Admitted:
+			return p.Entry
+		case queue.Expired:
+			s.t.Fatalf("waiting room of %s: the entry expired", sale)
+		}
+		method = "GET"
+		time.Sleep(min(time.Duration(p.PollAfterMS)*time.Millisecond, 50*time.Millisecond))
+	}
+	s.t.Fatalf("waiting room of %s: not let in", sale)
+	return ""
 }

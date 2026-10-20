@@ -104,12 +104,9 @@ func (s *Stack) Check(saleID string) Summary {
 	if err = rows.Err(); err != nil {
 		s.t.Fatal(err)
 	}
-	payments, err := s.SettleClient.Payments(ctx, sale.SettleSession, 50)
+	payments, err := s.SettleClient.AllPayments(ctx, sale.SettleSession)
 	if err != nil {
 		s.t.Fatal(err)
-	}
-	if len(payments) == 50 {
-		s.t.Fatal("too many payments to check them all")
 	}
 	byID := map[string]settleclient.Payment{}
 	for _, p := range payments {
@@ -190,4 +187,69 @@ func (s *Stack) Check(saleID string) Summary {
 		s.t.Errorf("%d workflows failed to compensate, %d jobs discarded", failedFlows, discarded)
 	}
 	return summary
+}
+
+// PayTimes tells how long the sale's paid orders took: from paying to
+// the payment made in settle, to its outcome learned, and to the order's
+// end, as the 50th and 95th percentiles and the most.
+func (s *Stack) PayTimes(sale string) string {
+	s.t.Helper()
+	rows, err := s.Pool.Query(context.Background(), `WITH t AS (
+		SELECT o.id,
+			min(e.at) FILTER (WHERE e.status = 'paying') AS paying,
+			min(e.at) FILTER (WHERE e.detail LIKE 'payment % made, %') AS made,
+			min(e.at) FILTER (WHERE e.detail LIKE 'payment % succeeded' OR e.status IN ('failed', 'refunding')) AS known,
+			max(e.at) FILTER (WHERE e.status IN ('confirmed', 'failed', 'refunded')) AS ended
+		FROM orders o JOIN order_events e ON e.order_id = o.id WHERE o.sale_id = $1 AND o.scenario IS NOT NULL GROUP BY o.id)
+		SELECT what, count(d), coalesce(percentile_cont(0.5) WITHIN GROUP (ORDER BY d), 0),
+			coalesce(percentile_cont(0.95) WITHIN GROUP (ORDER BY d), 0), coalesce(max(d), 0)
+		FROM t, LATERAL (VALUES (1, 'made', extract(epoch FROM made - paying)), (2, 'known', extract(epoch FROM known - paying)),
+			(3, 'ended', extract(epoch FROM ended - paying))) v(n, what, d)
+		GROUP BY n, what ORDER BY n`, sale)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	defer rows.Close()
+	var b strings.Builder
+	for rows.Next() {
+		var what string
+		var n int
+		var p50, p95, most float64
+		if err = rows.Scan(&what, &n, &p50, &p95, &most); err != nil {
+			s.t.Fatal(err)
+		}
+		fmt.Fprintf(&b, "%s %.2fs/%.2fs/%.2fs (%d); ", what, p50, p95, most, n)
+	}
+	return strings.TrimSuffix(b.String(), "; ")
+}
+
+// JobTimes tells, for each kind of job, how many ran, how long they
+// waited past their time to start (the last attempt) and how long they
+// ran, as the 50th and 95th percentiles; and how the pool fared.
+func (s *Stack) JobTimes() string {
+	s.t.Helper()
+	rows, err := s.Pool.Query(context.Background(), `SELECT kind, count(*), sum(attempt),
+		percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM started_at - run_at)),
+		percentile_cont(0.95) WITHIN GROUP (ORDER BY extract(epoch FROM started_at - run_at)),
+		percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM finished_at - started_at)),
+		percentile_cont(0.95) WITHIN GROUP (ORDER BY extract(epoch FROM finished_at - started_at))
+		FROM conveyor_jobs WHERE started_at IS NOT NULL AND finished_at IS NOT NULL GROUP BY kind ORDER BY kind`)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	defer rows.Close()
+	var b strings.Builder
+	for rows.Next() {
+		var kind string
+		var n, attempts int
+		var w50, w95, r50, r95 float64
+		if err = rows.Scan(&kind, &n, &attempts, &w50, &w95, &r50, &r95); err != nil {
+			s.t.Fatal(err)
+		}
+		fmt.Fprintf(&b, "\n  %-22s %5d jobs %5d attempts, waited %.2fs/%.2fs, ran %.3fs/%.3fs", kind, n, attempts, w50, w95, r50, r95)
+	}
+	st := s.Pool.Stat()
+	fmt.Fprintf(&b, "\n  pool: %d acquired, %d waited for a connection, %v waiting in all", st.AcquireCount(), st.EmptyAcquireCount(),
+		st.EmptyAcquireWaitTime().Round(time.Millisecond))
+	return b.String()
 }

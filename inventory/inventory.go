@@ -334,6 +334,17 @@ type Tally struct {
 // funded exactly the seats there are and the orders' markers. An error
 // means the inventory is broken.
 func TallyOf(sale string, accounts []ledger.Account) (Tally, error) {
+	return tallyOf(sale, accounts, true)
+}
+
+// SeatsOf counts a sale's seats from its accounts as each seat's account
+// has it, checking each seat but not the accounts against each other: it
+// is for accounts read in pages, which are not of one moment.
+func SeatsOf(sale string, accounts []ledger.Account) (Tally, error) {
+	return tallyOf(sale, accounts, false)
+}
+
+func tallyOf(sale string, accounts []ledger.Account, strict bool) (Tally, error) {
 	t := Tally{Seats: map[string]SeatState{}}
 	var venue, sold, booked *ledger.Account
 	prefix := SalePrefix(sale)
@@ -363,10 +374,14 @@ func TallyOf(sale string, accounts []ledger.Account) (Tally, error) {
 		}
 	}
 	if venue == nil || sold == nil || booked == nil {
-		if len(t.Seats) > 0 || t.Ready || venue != nil || sold != nil || booked != nil {
-			return Tally{}, errors.New("inventory: a sale without its venue, sold or booked account")
+		switch {
+		case len(t.Seats) == 0 && !t.Ready && venue == nil && sold == nil && booked == nil:
+			return t, nil
+		case !strict:
+			// Removed between pages.
+			return Tally{Closing: true}, nil
 		}
-		return t, nil
+		return Tally{}, errors.New("inventory: a sale without its venue, sold or booked account")
 	}
 	if venue.CreditsPosted > 0 || booked.DebitsPosted > 0 {
 		return Tally{Closing: true}, nil
@@ -383,6 +398,7 @@ func TallyOf(sale string, accounts []ledger.Account) (Tally, error) {
 	}
 	t.Capacity = len(t.Seats)
 	switch {
+	case !strict:
 	case venue.DebitsPosted != uint64(t.Capacity)+booked.CreditsPosted || venue.DebitsPending+venue.CreditsPending > 0:
 		return Tally{}, fmt.Errorf("inventory: venue paid out %d, there are %d seats and %d booked", venue.DebitsPosted, t.Capacity, booked.CreditsPosted)
 	case sold.CreditsPending != uint64(t.Held) || sold.DebitsPosted > sold.CreditsPosted ||
