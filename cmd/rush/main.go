@@ -30,7 +30,7 @@ import (
 	"syscall"
 	"time"
 
-	"conveyor"
+	"github.com/Easlkad/conveyor"
 
 	"github.com/Easlkad/quorum/raft"
 	"github.com/Easlkad/rush/api"

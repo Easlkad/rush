@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"conveyor"
+	"github.com/Easlkad/conveyor"
 
 	"github.com/Easlkad/rush/api"
 	"github.com/Easlkad/rush/fault"

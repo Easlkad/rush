@@ -24,7 +24,7 @@ import (
 	"sync"
 	"time"
 
-	"conveyor"
+	"github.com/Easlkad/conveyor"
 
 	"github.com/Easlkad/rush/inventory"
 	"github.com/Easlkad/rush/settleclient"
